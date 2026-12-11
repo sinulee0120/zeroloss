@@ -345,3 +345,52 @@ def test_a_tablets_wifi_shows_from_its_own_seconds() -> None:
     assert wifi_text(rec) == "Wi-Fi 5GHz · ch 149 · 80 MHz · 11ax · -31 dBm · 1201 Mbps"
     assert wifi_text({"rssi": -40}) == "Wi-Fi -40 dBm"  # what it has, nothing made up
     assert wifi_text({"wbd": "5GHz"}) == ""  # no signal reading: not on Wi-Fi now
+
+
+def test_a_receiver_that_went_silent_has_grey_cells_and_no_pass() -> None:
+    """05 5.3 grey "보고 누락, 장비 끊김" (2026-12-04 kill test, R20261204-223004): a tablet
+    whose app stopped 3 min in had one cell, the others two, and no grey; a test that ran
+    its full time would have been PASS."""
+    from controller.judge import judge_run
+    from modules.iptv.run import create
+
+    rules = create()
+    p = validate(plan(duration_s=900))
+    first = {**summary(300, False), "index": 0, "start_elapsed_s": 0}
+    r = judge_run(rules, p, {"rx": [first]}, planned_s=900, measured_s=900.4, completed=True)
+    cells = r["devices"][0]["cells"]
+    assert [(c["index"], c["color"]) for c in cells] == [(0, "green"), (1, "grey"), (2, "grey")]
+    assert r["verdict"] == "INCOMPLETE" and r["devices"][0]["colors"]["grey"] == 2
+
+
+def test_the_last_seconds_before_a_stop_are_not_missing() -> None:
+    from controller.judge import missing_cells
+
+    pieces = [{"index": 0}, {"index": 1}]
+    assert missing_cells(pieces, 300, 620.0, 36000) == []  # cell 2 has 20 s: not asked for
+    assert missing_cells(pieces, 300, 640.0, 36000) == [2]
+    assert missing_cells([], 300, 10.0, 36000) == []
+
+
+def test_seconds_a_tablet_app_was_down_make_its_cell_grey() -> None:
+    """09 TAB-003: the app started again; the seconds it was down had no data."""
+    from modules.iptv.run import create
+
+    rules = create()
+    color, why = rules.cell_color({**summary(300, False), "receiver": {"down_s": 42}}, 50.0)
+    assert color.value == "grey" and any("no data for 42 s" in w for w in why)
+
+
+def test_a_freeze_in_a_cell_with_a_second_of_no_packets_is_not_the_receivers() -> None:
+    """2026-12-04 (R20261204-230451): a gap's loss is counted when it ends, maybe in the
+    next cell; a cell whose packets stopped is not "playback issue with clean packets"."""
+    from modules.iptv.run import create
+
+    rules = create()
+    s = summary(300, False)
+    s["playback"] = {**(s.get("playback") or {}), "freezes": 3}
+    color, why = rules.cell_color(s, 50.0)
+    assert color.value == "yellow" and any("clean packets" in w for w in why)
+    s["bitrate_bps"] = {**(s.get("bitrate_bps") or {}), "min": 0}
+    _, why = rules.cell_color(s, 50.0)
+    assert not any("clean packets" in w for w in why)

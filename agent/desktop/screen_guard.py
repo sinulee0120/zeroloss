@@ -1,17 +1,25 @@
-"""No screen blanking or locking while the player plays (docs/09-exceptions.md RCV-006,
+"""No screen blanking or locking while Agent Desktop runs (docs/09-exceptions.md RCV-006,
 03 F20).
 
-In the user's session: while a player job runs, ask the screen saver not to start
-(``org.freedesktop.ScreenSaver.Inhibit``) and give that back when no job runs. Every
-check also asks whether the screen is locked or blank anyway (``GetActive``): that is
-told once (RCV-006, the cells get a warning) and cleared when it is back. Sleep is the
-node's (SYS-005). ``Bus`` is the only part that talks D-Bus, so tests bring their own.
+In the user's session: ask the screen saver not to start
+(``org.freedesktop.ScreenSaver.Inhibit``) for as long as the Desktop runs — between
+tests too (2026-12-05 user: "앱이 켜져있으면 컴퓨터가 화면이 안꺼져야하는데 아침에 보니
+또 잠겨있네": held only while a player played, the PC locked overnight and the next
+test played behind the lock). While a player job runs every check also asks whether the
+screen is locked or blank anyway (``GetActive``): that is told once (RCV-006, the cells
+get a warning) and cleared when it is back. Sleep is the node's (SYS-005). ``Bus`` is
+the only part that talks D-Bus, so tests bring their own. Windows has no such bus:
+``WinScreen`` keeps the display on the same way (SetThreadExecutionState).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+
+from core.blocks.screen_on import WinScreen
+
+__all__ = ["Bus", "ScreenGuard", "WinScreen", "answer", "cookie"]
 
 APP = "ZeroLoss Agent Desktop"
 REASON = "A ZeroLoss test is playing video on this PC"
@@ -25,6 +33,19 @@ def answer(reply: Any, error_type: Any) -> bool | None:
         return None
     args = reply.arguments()
     return bool(args[0]) if args else None
+
+
+def cookie(reply: Any, error_type: Any) -> int | None:
+    """Inhibit's cookie, or None when the call failed (2026-12-05 review: an error reply
+    carries its error text as the argument; ``int()`` of it raised in every check, so the
+    lock warning, RCV-006, never ran). None is asked again at the next check."""
+    if reply.type() == error_type:
+        return None
+    args = reply.arguments()
+    try:
+        return int(args[0]) if args else None
+    except (TypeError, ValueError):
+        return None
 
 
 class Bus:
@@ -46,9 +67,7 @@ class Bus:
         return bool(self._iface.isValid())
 
     def inhibit(self) -> int | None:
-        reply = self._iface.call("Inhibit", APP, REASON)
-        args = reply.arguments()
-        return int(args[0]) if args else None
+        return cookie(self._iface.call("Inhibit", APP, REASON), self._error)
 
     def uninhibit(self, cookie: int) -> None:
         self._iface.call("UnInhibit", cookie)
@@ -72,11 +91,8 @@ class ScreenGuard:
         if not getattr(self.bus, "ok", False):
             return  # no screen saver on this desktop: nothing to hold
         playing = self._running()
-        if playing and self.cookie is None:
+        if self.cookie is None:  # held while the Desktop runs, not only while it plays
             self.cookie = self.bus.inhibit()
-        elif not playing and self.cookie is not None:
-            self.bus.uninhibit(self.cookie)
-            self.cookie = None
         locked = bool(playing and self.bus.active())
         if locked and not self.locked:
             self._tell("ZL-RCV-006", "warn",

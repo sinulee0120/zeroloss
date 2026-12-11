@@ -35,6 +35,7 @@ APP_WAIT_S = 20.0  # a just started app opens its API within a few seconds
 SETTLED_OK_S = 2  # 05 2.1-2: playback "ok" this many seconds in a row ends warm-up
 SETTLE_MAX_S = 5  # ... or this long after the picture began, whatever it shows
 FRONT_EVERY_S = 10  # how often the app is asked whether its screen is in front (TAB-016)
+APP_RESTART_EVERY_S = 30.0  # 09 TAB-003: a stopped app is started again at most this often
 APP_KEYS_DROPPED = ("type", "seq", "e")  # the app's own numbering; ours starts at measuring
 # iptv R-25: the tablet's receive counters (hd nd ne ue ub, as on a PC) read through adb
 # with each pull; their rise goes on the newest second of that pull (at most a second off,
@@ -128,6 +129,11 @@ class TabletReceiver:
         self._ticks = 0
         self._ok_run = 0  # warm-up: seconds of playback "ok" in a row
         self._showing_s = 0  # warm-up: seconds since the player showed a picture
+        self._rewarm = False  # TAB-003: the app runs again, its first seconds are a new join
+        self._down = False  # TAB-003 said, until the app runs again
+        self._restart_failed = False  # TAB-003: a failed restart said once
+        self._restart_tried = -math.inf
+        self._took_at: float | None = None  # when the last measured second was taken
         self._uids: set[int] = set()
         self._counted: dict[str, int] | None = None  # the last read, cumulative
         self._rise: dict[str, int] = {}  # risen since, not yet on a second
@@ -140,13 +146,27 @@ class TabletReceiver:
 
     # ---------------------------------------------------------------- start / stop
 
-    def start(self) -> None:
+    def _start_params(self) -> dict[str, Any]:
         c = self.cfg
         params: dict[str, Any] = {"group": c.group, "port": c.port, "ch": c.ch, "play": c.play,
                                   "buffer_ms": c.buffer_ms}  # fmt: skip
         if c.prime is not None:  # the payload names the run, the channel and flow 0
             params["prime"] = {**c.prime, "payload": prime_payload(c.run_id, c.ch, 0).decode(),
                                "stop": stop_payload(c.run_id, c.ch, 0).decode()}  # fmt: skip
+        return params
+
+    def _start_receiving(self) -> None:
+        """The app in front, answering, told to receive; records from before stay out.
+        Raises TabletError."""
+        c = self.cfg
+        self.tablets.start_app(c.serial)
+        self._wait_app()
+        self.tablets.call(c.serial, "POST", "/v1/receiver/start", self._start_params())
+        status = self.tablets.call(c.serial, "GET", "/v1/records?after=999999999")
+        self._after = int(status.get("last_seq") or 0)
+
+    def start(self) -> None:
+        c = self.cfg
         try:
             # the picture needs the app in front (2026-10-23: started from the home screen,
             # it measured but showed nothing, pb "none"); measuring goes on behind anyway
@@ -154,13 +174,9 @@ class TabletReceiver:
             self._pause_scans()
             self._hold_wifi()
             self.tablets.clear_leftovers(c.serial)
-            self.tablets.start_app(c.serial)
-            self._wait_app()
-            self.tablets.call(c.serial, "POST", "/v1/receiver/start", params)
-            status = self.tablets.call(c.serial, "GET", "/v1/records?after=999999999")
+            self._start_receiving()  # records from before this start stay out
         except TabletError as e:
             raise _start_error(c, e) from e
-        self._after = int(status.get("last_seq") or 0)  # records from before this start stay
         try:
             self._uids = self.tablets.app_uids(c.serial)
         except TabletError:
@@ -232,8 +248,8 @@ class TabletReceiver:
                 self.tablets.call(self.cfg.serial, "GET", "/v1/health")
                 return
             except TabletError:
-                if time.monotonic() >= deadline:
-                    raise
+                if time.monotonic() >= deadline or self._halt.is_set():
+                    raise  # a restart (TAB-003) gives up when the test is stopping
                 self._sleep(1.0)
 
     def stop(self) -> None:
@@ -276,7 +292,13 @@ class TabletReceiver:
         while not self._wait(PULL_EVERY_S):
             try:
                 self._pull()
+            except _AppStartedAgain:
+                self._app_stopped("the app was started again by Android and is not receiving")
+                continue
             except TabletError as e:
+                if self._app_gone(e):
+                    self._app_stopped("the app is not running on the tablet")
+                    continue
                 if not self._away:
                     self._away = True
                     text = f"{self.cfg.device}: the tablet does not answer ({e.why})"
@@ -284,12 +306,61 @@ class TabletReceiver:
                 continue
             if self._away:
                 self._away = False
-                self._event("ZL-INFO", "info", f"{self.cfg.device}: the tablet answers again")
+                # 2026-12-03 (R20261128-133034: 18 TAB-001 and not one "answers again" in the
+                # run's log): an info without clears never reached the Controller, so every
+                # absence stayed open on the Problems board and in the report (as GAP-190)
+                self._event("ZL-INFO", "info", f"{self.cfg.device}: the tablet answers again",
+                            clears=["ZL-TAB-001"])  # fmt: skip
             if self._ticks % WIFI_EVERY_S == 0:
                 self._read_wifi()
             self._ticks += 1
             if self.cfg.play and self._ticks % FRONT_EVERY_S == 0:
                 self._keep_in_front()
+
+    def _app_gone(self, e: TabletError) -> bool:
+        """TAB-003, not TAB-001: the app does not answer while adb reaches the tablet and
+        finds no app process. Not able to ask is the tablet's own absence (TAB-001)."""
+        if e.what != "tablet app":
+            return False
+        try:
+            return not self.tablets.app_running(self.cfg.serial)
+        except TabletError:
+            return False
+
+    def _app_stopped(self, why: str) -> None:
+        """09 TAB-003 (2026-12-04 kill test, R20261204-223004: the app force-stopped 3 min
+        in stayed down for the rest of the test, said only as "the tablet does not
+        answer"): it is started again over adb on the same channel, at most every
+        ``APP_RESTART_EVERY_S``. Its first seconds are a new join (warm-up again, 05 2.1-2);
+        the seconds it was down stay without data (grey)."""
+        c = self.cfg
+        if not self._down:
+            self._down = True
+            self._event("ZL-TAB-003", "warn", f"{c.device}: {why}; starting it again")
+        now = time.monotonic()
+        if now - self._restart_tried < APP_RESTART_EVERY_S:
+            return
+        self._restart_tried = now
+        try:
+            self._start_receiving()
+            if self._halt.is_set():  # Stop came while it started: the app stops too
+                self.tablets.call(c.serial, "POST", "/v1/receiver/stop")
+                return
+        except TabletError as e:
+            if not self._restart_failed and not self._halt.is_set():
+                self._restart_failed = True
+                self._event(
+                    "ZL-TAB-003",
+                    "error",
+                    f"{c.device}: the app could not be started "
+                    f"again ({e.why}); it is tried every {APP_RESTART_EVERY_S:.0f} s",
+                )
+            return
+        self._down = self._restart_failed = False
+        self._rewarm = True
+        self._ok_run = self._showing_s = 0
+        self._event("ZL-INFO", "info", f"{c.device}: the app runs again, receiving CH{c.ch}",
+                    clears=["ZL-TAB-003", "ZL-TAB-001"])  # fmt: skip
 
     def _keep_in_front(self) -> None:
         """TAB-016: behind another screen the app measures on but shows no picture (pb
@@ -308,12 +379,21 @@ class TabletReceiver:
 
     def _pull(self) -> None:
         got = self.tablets.call(self.cfg.serial, "GET", f"/v1/records?after={self._after}")
+        if int(got.get("last_seq") or 0) < self._after:  # its numbering began again (TAB-003)
+            raise _AppStartedAgain
         self._count()
         records = got.get("records") or []
+        # the counters read: on every second, the rise since the last read on the last one
+        # (2026-12-05 R20261205-165529: a pull now and then brought two seconds, and the
+        # first had no hd nd ne ue ub at all -- 231 of 3,604 seconds "not measured", 02 7)
+        known = [key for key in COUNTER_KEYS if key in (self._counted or {})]
         for i, r in enumerate(records):
             self._after = max(self._after, int(r.get("seq") or 0))
-            if i == len(records) - 1 and self.measuring:
-                r = {**r, **{key: int(r.get(key) or 0) + n for key, n in self._rise.items()}}
+            # (no rise is kept before measuring: the first measured second has 0 then)
+            rise = self._rise if i == len(records) - 1 else {}
+            r = {**r, **{key: int(r.get(key) or 0) + rise.get(key, 0)
+                         for key in dict.fromkeys([*known, *rise])}}  # fmt: skip
+            if rise:
                 self._rise = {}
             self._take(r)
 
@@ -394,12 +474,26 @@ class TabletReceiver:
             header = {"ch": c.ch, "group": f"{c.group}:{c.port}", "serial": c.serial}
             self._recorder = Recorder(self.records_dir, c.run_id, c.device, c.build, header)
             self._event("ZL-INFO", "info", f"{self.cfg.device}: warm-up done, measuring")
+        if self._rewarm:  # TAB-003: a new join after the app was started again
+            if int(r.get(k.RECEIVED, 0) or 0) <= 0 or not r.get(k.PAT_SEEN):
+                return
+            if self.cfg.play and not self._settled(r.get(k.PLAYBACK)):
+                return
+            self._rewarm = False
+            down = 0
+            if self._took_at is not None:  # the seconds it was down: no data, not squeezed out
+                down = max(0, round(time.monotonic() - self._took_at) - 1)
+                self._e += down
+            self._event("ZL-INFO", "info", f"{self.cfg.device}: warm-up done again, measuring")
+            if down:  # its cell is grey for them (05 5.3 "보고 누락")
+                r = {**r, k.DOWN_S: down}
         rec = {key: v for key, v in r.items() if key not in APP_KEYS_DROPPED}
         rec = {"e": self._e, **self._wifi, **rec}
         if int(rec.get(k.WIFI_SCANS) or 0) and int(rec.get(k.LOST) or 0):  # R-25
             rec[k.SCAN_LOST] = int(rec[k.LOST])
         self._window_from_measuring(rec)
         self._e += 1
+        self._took_at = time.monotonic()
         self.lost_total += int(rec.get(k.LOST, 0) or 0)
         assert self._recorder is not None
         self._recorder.write_second(rec["e"], {key: v for key, v in rec.items() if key != "e"})
@@ -478,6 +572,16 @@ class TabletReceiver:
                 info["kept_less"] = f"no screen picture: {err2}"
         finally:
             self._shooting = False
+        # the tablet's own Wi-Fi and power lines of those minutes: they roll over in ~2 h
+        # (receiverPC 2026-12-05, a tablet stall that could no longer be read)
+        log = self.records_dir / f"{stem}.txt"
+        try:
+            self.tablets.log_slice(c.serial, log)
+            info["log"] = log.name
+            self._shot_bytes += log.stat().st_size
+        except (TabletError, OSError) as err:
+            info["log"] = None
+            info["log_missing"] = str(err)
         # the loss of those seconds is counted after the 1 s reorder window: written too
         # (receiverPC 2026-10-31: the json said "CC errors 10" for ~300 lost packets)
         lost = sum(int(r.get(k.LOST) or 0) for r in list(self._recent)
@@ -502,9 +606,15 @@ class TabletReceiver:
                 "lost_total": self.lost_total, "last_1s": self.last_1s,
                 "recent_1s": self._recent[-RECENT_1S:]}  # fmt: skip
 
-    def _event(self, code: str, level: Level, text: str) -> None:
-        self.bus.publish(Event(code, level, text, data={"module": "iptv",
-                                                         "device": self.cfg.device}))  # fmt: skip
+    def _event(self, code: str, level: Level, text: str, clears: list[str] | None = None) -> None:
+        data: dict[str, Any] = {"module": "iptv", "device": self.cfg.device}
+        if clears:
+            data["clears"] = clears  # 02 8: the Controller takes a node's info only with these
+        self.bus.publish(Event(code, level, text, data=data))
+
+
+class _AppStartedAgain(Exception):
+    """The app's record numbering began again: Android started it anew (TAB-003)."""
 
 
 def _start_error(c: TabletConfig, e: TabletError) -> Exception:

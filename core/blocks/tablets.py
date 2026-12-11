@@ -13,10 +13,12 @@ import builtins
 import contextlib
 import json
 import re
+import shlex
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,14 @@ TIMER_SCANNERS = ("com.samsung.android.mcfds",)
 JOIN_WAIT_S = 30.0  # 09 TAB-014: the SSID and address are checked for 30 s
 SCAN_EVERY_S = 30.0  # a tablet is asked for a fresh Wi-Fi scan at most this often
 WIFI_HELD = "wifi-held.json"  # what hold_wifi changed on each tablet, to put back
+# what a tablet's evidence keeps of its own log (receiverPC 2026-12-05, measured on
+# tablet-2): the 3-s Wi-Fi samples (their tag carries an instance id, so a tag filter
+# misses them), the supplicant, Wi-Fi watchdog, power, doze and app kills or starts.
+# Matched on the tablet: ~75 kB for 10 min, ~3.5 s of adb time (off the measuring path)
+LOG_MATCH = ("L2ConnectedState screen=|wpa_supplicant|WifiConnectivityMonitor|"
+             "PowerManagerService|DeviceIdleController|Force stopping|Start proc|"
+             "disconnect|roam")  # fmt: skip
+LOG_BACK_S = 300  # the log of the last 5 min, by the tablet's own clock
 # cmd wifi set-network-selection-config <screen off> <screen on> -a <0 none, 2 off>: the
 # sufficiency checks stay on, the selection while associated is off for the test
 SELECTION = ["set-network-selection-config", "enabled", "enabled", "-a"]
@@ -162,7 +172,21 @@ HE = (
     (1201.0, 80),
     (2402.0, 160),
 )  # 1 and 2 streams, 0.8 us guard, top MCS; 286.8 is 2x20 or 1x40
-TOP_MBPS = {"11ax": HE, "11be": HE,
+# Wi-Fi 7 (11be) tops at MCS 13 (4096-QAM), the same way: 1 and 2 streams up to 80 MHz,
+# 2 at 160 (2026-12-05 R20261205-165529: tablet-1 at 1441 Mbps for 2,513 s and tablet-2 at
+# 720 for 761 s, both 80 MHz, had no width -- 11be had only the 11ax table); 344.1 is 2x20
+# or 1x40. Its links also sit at the 11ax top rates (MCS 11), so those stay.
+EHT = (
+    *HE,
+    (172.1, 20),
+    (344.1, 20),
+    (344.1, 40),
+    (688.2, 40),
+    (720.6, 80),
+    (1441.2, 80),
+    (2882.4, 160),
+)
+TOP_MBPS = {"11ax": HE, "11be": EHT,
             "11ac": ((86.7, 20), (173.3, 20), (200.0, 40), (400.0, 40), (433.3, 80),
                      (866.7, 80), (1733.3, 160))}  # fmt: skip
 
@@ -681,6 +705,26 @@ class Tablets:
             with contextlib.suppress(AdbError):
                 self.adb.shell(serial, ["rm", "-f", remote])
 
+    def log_slice(self, serial: str, out: Path) -> None:
+        """The tablet's Wi-Fi, power and app-manager log lines of the last minutes, saved
+        with a trouble second's evidence (receiverPC 2026-12-05: a tablet writes ~100k
+        log lines in 10 min, so a stall's lines were gone ~2 h later). Matched on the
+        tablet, so a few hundred lines come over."""
+        try:
+            now = self.adb.shell(serial, ["date", "'+%Y-%m-%d %H:%M:%S'"]).strip()
+            pc = datetime.now(UTC).isoformat(timespec="seconds")
+            since = datetime.strptime(now, "%Y-%m-%d %H:%M:%S") - timedelta(seconds=LOG_BACK_S)
+            text = self.adb.shell(serial, ["logcat", "-d", "-v", "threadtime", "-T",
+                                           shlex.quote(since.strftime("%m-%d %H:%M:%S.000")),
+                                           "-e", shlex.quote(LOG_MATCH)], 30.0)  # fmt: skip
+        except AdbError as e:
+            raise TabletError("read the tablet's log", e.why) from e
+        except ValueError as e:  # the tablet's ``date`` answered something else
+            raise TabletError("read the tablet's log", f"tablet clock {e}") from e
+        # a tablet's clock may be days off (tablet-1, +130 d): both clocks head the file
+        head = f"# tablet clock {now} (its local time), this PC {pc}\n"
+        out.write_text(head + text, encoding="utf-8")
+
     def screenshot(self, serial: str, out: Path) -> None:
         """What the tablet's screen shows now, as a PNG on this PC (F23 for tablets,
         2026-10-31 user: "태블릿 깨진거 스크린샷은 왜 없냐고"). Only its own temporary file
@@ -735,6 +779,15 @@ class Tablets:
         except AdbError as e:
             raise TabletError("start the app", e.why, "Install the app first.") from e
         return {"started": True}
+
+    def app_running(self, serial: str) -> bool:
+        """09 TAB-003: is the app's process alive? ``pidof`` ends 1 with none, so the
+        shell is told to end 0 either way; a failing adb is the tablet's (TAB-001)."""
+        try:
+            out = self.adb.shell(serial, ["pidof", APP, "||", "true"])
+        except AdbError as e:
+            raise TabletError("read the app process", e.why) from e
+        return bool(out.strip())
 
     def stop_app(self, serial: str) -> dict[str, Any]:
         self.forget(serial)

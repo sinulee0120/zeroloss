@@ -63,6 +63,7 @@ class IptvPlan:
     whole_movie: bool = False  # S-55: the whole S-48 file, not its first 10 minutes
     videos: str = ""  # S-70: the sender PC's video folder ("" = its default, GAP-195)
     primed: bool = False  # this plan sends primed unicast (On, or Auto after step 5)
+    prime_why: str | None = None  # Auto: why primed, when not "no multicast came through"
     sender_ip: str | None = None  # where receivers send the prime (nics, else hosts)
     on_air: tuple[int, ...] = ()  # channels the sender sends (20 GAP-91)
     zap_every_s: float | None = None  # S-21 automatic channel change, None = Manual
@@ -1068,6 +1069,7 @@ def cell_color(summary: dict[str, Any], jitter_warn_ms: float) -> tuple[Color, t
         lost=int(loss.get("lost") or 0),
         host_drops=int((summary.get("receiver") or {}).get("host_drops") or 0),
         scan_lost=int((summary.get("receiver") or {}).get("scan_lost") or 0),
+        down_s=int((summary.get("receiver") or {}).get("down_s") or 0),
         jitter_max_ms=float(jit.get("max_ms") or 0.0),
         pdv_pp_ms=_pdv(jit), wireless=bool(summary.get("wifi")),
         p1_errors=int((summary.get("ts") or {}).get("p1_errors") or 0),
@@ -1093,6 +1095,9 @@ def _playback_issue(summary: dict[str, Any]) -> bool:
     pb = summary.get("playback") or {}
     clean = not int((summary.get("loss") or {}).get("lost") or 0) \
         and not int((summary.get("ts") or {}).get("p1_errors") or 0)  # fmt: skip
+    # 2026-12-04 (R20261204-230451): a second with no packets is no clean second; a gap's
+    # loss is counted when it ends, maybe in the next cell
+    clean = clean and (summary.get("bitrate_bps") or {}).get("min") != 0
     issues = ("freezes", "frame_drops", "decoder_errors", "player_restarts")
     return clean and any(int(pb.get(x) or 0) > 0 for x in issues)
 
@@ -1367,12 +1372,13 @@ def report_source(p: IptvPlan, module_data: dict[str, dict[str, Any]]) -> dict[s
     return {"source": source, "source_fallback": fallback}
 
 
-def probe_fallback(p: IptvPlan) -> IptvPlan | None:
+def probe_fallback(p: IptvPlan, why: str | None = None) -> IptvPlan | None:
     """S-18 Auto (iptv 4.5): after a multicast test send reached nobody behind a NAT,
-    the plan to try next — primed. None when there is nothing else to try."""
+    the plan to try next — primed. None when there is nothing else to try. ``why``: the
+    reason when it is not that one (GAP-218: only the Wi-Fi tablets got none)."""
     if p.prime_setting != "Auto" or p.primed or p.sender_ip is None:
         return None
-    return replace(p, primed=True)  # tablets too: the app primes (2026-11-26)
+    return replace(p, primed=True, prime_why=why)  # tablets too: the app primes (2026-11-26)
 
 
 def path_note(p: IptvPlan) -> dict[str, Any]:
@@ -1381,6 +1387,9 @@ def path_note(p: IptvPlan) -> dict[str, Any]:
         # 2026-11-05 user ("이게 앱에 왜뜨냐고": a router without an IGMP proxy): what was
         # seen is only that multicast came through, not how the router did it
         return {"path": "igmp", "note": "multicast came through the router (WAN → LAN)"}
+    if p.prime_why:  # GAP-218: multicast came to a PC, not to the Wi-Fi tablets
+        return {"path": "primed", "note": f"primed unicast ({p.prime_why}) — not the real "
+                "IPTV path"}  # fmt: skip
     why = "S-18 On" if p.prime_setting == "On" else "no multicast came through"
     return {"path": "primed", "note": f"primed unicast ({why}): no IGMP proxy on the DUT "
             "(development/SDK build?) — not the real IPTV path"}  # fmt: skip

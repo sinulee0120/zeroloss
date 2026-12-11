@@ -79,6 +79,7 @@
 | `discovery` | 발견 요청·답(UDP, 노드 포트와 같은 번호): 노드 쪽 답하기(IDLE일 때만), Controller 쪽 방송·모으기, NIC별 방송 주소 | 노드 Core, Controller(06 10.2) |
 | `udp_receiver` | 소켓 열기, 멀티캐스트 가입·탈퇴, 큰 수신 버퍼, 수신 시각 | IPTV 수신, throughput UDP, 2차 기능 |
 | `seq_tracker` | 순번 추적: 손실·중복·순서 뒤바뀜·정렬 창·되돌아감 | IPTV(RTP), throughput UDP, … |
+| `in_order` | 순번 추적이 받은 패킷을 정렬 창 뒤 순번 순서로 넘김(TS 연속성 검사용, 20 GAP-233) | IPTV(RTP) |
 | `jitter_calc` | RFC 3550 Jitter, IPDV | IPTV, throughput UDP |
 | `rate_meter` | 초당 패킷·비트레이트 | 모든 송수신 |
 | `ts_analyzer` | MPEG-TS 검사(TR 101 290, PCR) | IPTV, 2차 스트리밍 |

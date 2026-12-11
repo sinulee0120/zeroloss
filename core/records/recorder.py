@@ -24,7 +24,7 @@ ZAP_NAME = re.compile(r"^([A-Za-z0-9_.-]{1,64})_zaps\.jsonl$")  # channel change
 # evidence of a trouble second (03 F23, 20 GAP-154): json, packet clip, picture (png, mp4:
 # a tablet's screen, 2026-10-31)
 EVIDENCE_NAME = re.compile(
-    r"^([A-Za-z0-9_.-]{1,64})_ev_e\d{6}_ch\d{1,2}\.(?:json|pcap|jpg|png|mp4)$"
+    r"^([A-Za-z0-9_.-]{1,64})_ev_e\d{6}_ch\d{1,2}\.(?:json|pcap|jpg|png|mp4|txt)$"
 )
 
 

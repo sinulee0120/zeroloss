@@ -196,29 +196,55 @@ def test_what_in_a_second_is_a_problem() -> None:
     assert rules.logger_reasons({"rx": 3300}, 50) == []
 
 
-def test_only_the_routers_problems_start_it_after_the_judging_wait() -> None:
+def _logging_run(
+    windows: dict[str, Any],
+) -> tuple[ctl.RunController, list[tuple[str, str]], list[str]]:
+    """A run whose Router Logger starts when idle and logs until told."""
     r = ctl.RunController.__new__(ctl.RunController)
     r._rules = rules.create()
     r._plan = SimpleNamespace(sender="tx")
-    r._windows = {"tx": {"sender": [[100.0, 110.0, "ZL-SND-026"]]}}
+    r._windows = windows
     r._logger_wait = []
     r.state = ctl.RunState.RUNNING
     got: list[tuple[str, str]] = []
+    said: list[str] = []
+    logger = SimpleNamespace(cfg={"jitter_ms": 50.0}, state="idle")
 
     def trigger(why: str, dev: str) -> bool:
         got.append((why, dev))
+        if logger.state != "idle":
+            return False
+        logger.state = "logging"
         return True
 
-    r.router_logger = SimpleNamespace(cfg={"jitter_ms": 50.0}, trigger=trigger)  # type: ignore[assignment]
-    r._node = lambda device: "rx"  # type: ignore[method-assign]
-    r._note_logger("tablet-1", {"lost": 40}, 105.0)  # the sender's noise
+    logger.trigger = trigger
+    r.router_logger = logger  # type: ignore[assignment]
+    r._node = lambda device: device if device == "t460-rx" else "rx"  # type: ignore[method-assign]
+    r._event = lambda code, level, text, device="", **_: said.append(text)  # type: ignore[method-assign]
+    return r, got, said
+
+
+def test_a_routers_problem_starts_it_at_once() -> None:
+    """GAP-235 (2026-12-05 user "firmware logging은 바로 해야지"): it waited 3 s to judge
+    first, so a tablet's 4.8 s stall was nearly over before the router's log began."""
+    r, got, said = _logging_run({"tx": {"sender": [[100.0, 110.0, "ZL-SND-026"]]}})
+    r._note_logger("tablet-1", {"lost": 40}, 105.0)  # inside the sender's window: not pressed
     r._note_logger("tablet-1", {"lost": 0}, 105.0 + ctl.LOGGER_JUDGE_S)
     assert got == []
     r._note_logger("tablet-1", {"lost": 3}, 200.0)  # nothing of the sender's then
-    r._note_logger("tablet-1", {"lost": 0}, 201.0)
-    assert got == []  # waits LOGGER_JUDGE_S for a late sender event
-    r._note_logger("tablet-1", {"lost": 0}, 200.0 + ctl.LOGGER_JUDGE_S)
     assert got == [("lost 3", "tablet-1")]
+    r._note_logger("tablet-1", {"lost": 0}, 200.0 + ctl.LOGGER_JUDGE_S)
+    assert got == [("lost 3", "tablet-1")] and said == []  # still the router's
+
+
+def test_one_that_turns_out_the_senders_is_said() -> None:
+    windows: dict[str, Any] = {"tx": {"sender": []}}
+    r, got, said = _logging_run(windows)
+    r._note_logger("tablet-1", {"rx": 0}, 300.0)
+    assert got == [("no video (0 packets)", "tablet-1")]
+    windows["tx"]["sender"].append([298.0, 304.0, "ZL-SND-026"])  # said a moment late
+    r._note_logger("tablet-1", {"lost": 0}, 300.0 + ctl.LOGGER_JUDGE_S)
+    assert len(said) == 1 and "not the router's" in said[0] and "tablet-1" in said[0]
 
 
 def test_a_pc_with_video_goes_on_when_its_tablets_have_none() -> None:
@@ -284,21 +310,55 @@ def test_a_warm_up_under_a_sender_window_does_not_start_the_logger() -> None:
 def test_every_routers_problem_of_a_second_reaches_the_logger() -> None:
     """2026-11-21 review: after one started it, the others due in the same look were
     dropped, so its "N more problem(s) meanwhile" count was short."""
-    r = ctl.RunController.__new__(ctl.RunController)
-    r._rules = rules.create()
-    r._plan = SimpleNamespace(sender="tx")
-    r._windows = {}
-    r._logger_wait = []
-    r.state = ctl.RunState.RUNNING
-    got: list[str] = []
-
-    def trigger(why: str, dev: str) -> bool:
-        got.append(dev)
-        return True
-
-    r.router_logger = SimpleNamespace(cfg={"jitter_ms": 50.0}, trigger=trigger)  # type: ignore[assignment]
-    r._node = lambda device: device  # type: ignore[method-assign]
+    r, got, _ = _logging_run({})
     for dev in ("tablet-1", "tablet-2", "t460-rx"):
         r._note_logger(dev, {"lost": 2}, 100.0)
+    assert [d for _, d in got] == ["tablet-1"]  # the first starts it at once
     r._note_logger("tablet-1", {"lost": 0}, 100.0 + ctl.LOGGER_JUDGE_S)
-    assert got == ["tablet-1", "tablet-2", "t460-rx"]
+    assert [d for _, d in got] == ["tablet-1", "tablet-2", "t460-rx"]  # the others counted
+
+
+def test_tablets_without_multicast_start_again_primed_once() -> None:
+    """2026-12-04 (R20261204-193702, user: "Retry primed"): the PC receiver was wired, the
+    short multicast test reached it, so the run went multicast; the Wi-Fi tablets got
+    nothing all run. Only tablets missing while a PC plays, behind a NAT, S-18 Auto: stop
+    and start again primed, once. A PC without video, or a second time, does not."""
+    data = {"receivers": [{"measuring": True}], "tablets": [{"id": "tablet-1", "measuring": False}]}
+    r, said, logged = _warming(data)
+    primed = SimpleNamespace(warmup_max_s=-10, sender="tx", tablets={"tablet-1": ("", "")},
+                             primed=True)  # fmt: skip
+    r._plan = SimpleNamespace(warmup_max_s=-10, sender="tx", tablets={"tablet-1": ("", "")})
+    r._nat, r._primed_retried, r._wireless = True, False, {}
+    stopped: list[bool] = []
+    sent: list[str] = []
+    base = r._rules
+    r._rules = SimpleNamespace(
+        probe_fallback=lambda plan, why=None: primed, heartbeat_key=base.heartbeat_key,
+        measuring=base.measuring, warmup_split=base.warmup_split,
+        start_steps=lambda plan: [[SimpleNamespace(device="tx", path="start")]],
+    )  # fmt: skip
+    r._stop_devices = lambda keep_send=False: stopped.append(keep_send)  # type: ignore[method-assign]
+
+    def send(step: Any) -> dict[str, Any]:
+        sent.append(step.device)
+        return {}
+
+    r._send = send  # type: ignore[method-assign]
+    r._step_done = lambda step: None  # type: ignore[method-assign]
+    with pytest.raises(ctl._RetryPrimed) as again:
+        r._wait_measuring()
+    assert again.value.plan is primed and again.value.missing == ["tablet-1"]
+    assert logged == []  # a restart primed is not a router problem for the Router Logger
+    r._start_primed(again.value)  # the tablet still has none: named, the test goes on
+    assert stopped == [False] and sent == ["tx"] and r._plan is primed
+    assert "starting again primed" in said[0][1] and said[-1][0] == "ZL-NET-003"
+    r2, _, _ = _warming({"receivers": [{"measuring": False}], "tablets": []})
+    r2._plan = r._plan
+    r2._nat, r2._primed_retried = True, False
+    assert r2._primed_instead([], ["rx"]) is None  # a PC without video: not this case
+    r._primed_retried = False
+    r._on_broadcast = True
+    assert r._primed_instead(["rx"], ["tablet-1"]) is None  # F18: not its sending to restart
+    r._on_broadcast = False
+    r._nat = False
+    assert r._primed_instead(["rx"], ["tablet-1"]) is None  # no NAT: nothing to prime

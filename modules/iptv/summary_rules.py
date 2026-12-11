@@ -38,6 +38,7 @@ RULES: dict[str, tuple[str, Agg]] = {
     "bitrate_max_bps": (k.BITRATE_BPS, Agg.MAX),
     "host_drops": (k.HOST_DROPS, Agg.SUM),
     "scan_lost": (k.SCAN_LOST, Agg.SUM),
+    "down_s": (k.DOWN_S, Agg.SUM),
     "p1_errors": (k.P1_ERRORS, Agg.SUM),
     "sync_loss": (k.SYNC_LOSS, Agg.SUM),
     "sync_byte_err": (k.SYNC_BYTE_ERR, Agg.SUM),
@@ -174,6 +175,7 @@ def shape(
         "receiver": {
             "host_drops": host_drops,
             "scan_lost": v["scan_lost"],
+            "down_s": v["down_s"],  # TAB-003: seconds without data while its app was down
             "rcvbuf_bytes": rcvbuf_bytes,
             "locks_ok": None,  # tablets only (P4)
             "non_video_traffic_bps": None,  # P3

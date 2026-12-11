@@ -74,6 +74,9 @@ def test_jobs_list_report_and_one_desktop() -> None:
     s = jobs.state(j["id"])
     assert s is not None and s.state == "IDLE" and not s.first_frame and not jobs.connected
     assert jobs.jobs("d2") and jobs.connected  # the first one is gone: another may take it
+    # GAP-224: the new Desktop (started again after the first died) counts from 1 again
+    jobs.report("d2", [{**rep, "events": [], "second": {"playback": "freeze"}}])
+    assert jobs.take_seconds(j["id"]) == [{"playback": "freeze"}]
 
 
 def test_wait_gone_and_missing_desktop_id() -> None:
@@ -91,9 +94,9 @@ def test_wait_gone_and_missing_desktop_id() -> None:
     assert jobs.wait_gone("a", 0.05)
 
 
-def remote(clock: Clock) -> tuple[RemotePlayer, DesktopJobs, list[tuple[str, str, str]]]:
+def remote(clock: Clock) -> tuple[RemotePlayer, DesktopJobs, list[tuple[Any, ...]]]:
     jobs = DesktopJobs(lambda e: None, clock)
-    got: list[tuple[str, str, str]] = []
+    got: list[tuple[Any, ...]] = []
     cfg = PlayerConfig("rtp://@239.1.1.1:5004", Path("/tmp/unused"), headless=True)
     return RemotePlayer(cfg, "r/x/ch1/player", jobs, lambda *e: got.append(e), clock), jobs, got
 
@@ -119,9 +122,13 @@ def test_remote_player_seconds() -> None:
     assert p.take_second().pb == "freeze"  # a late report repeats the last second
     clock.t += LINK_S + 0.1  # the Desktop went away
     s = p.take_second()
-    assert s.pb == "none" and [c for c, _, _ in got] == ["ZL-RCV-020"]
+    assert s.pb == "none" and [e[0] for e in got] == ["ZL-RCV-020"]
+    assert "not running" in got[0][2] and "by itself after a crash" in got[0][2]
     assert p.take_second().pb == "none" and len(got) == 1  # told once
     assert p.lower_priority() is False and jobs.jobs("d")[0]["config"]["lowered"] is True
+    report(4, playback="ok", dropped=0)  # started again on the PC: the problem clears
+    assert p.take_second().pb == "ok"
+    assert got[1][0] == "ZL-INFO" and got[1][3] == {"clears": ["ZL-RCV-020"]}
 
 
 def test_remote_player_stop() -> None:

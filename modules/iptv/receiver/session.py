@@ -9,9 +9,11 @@ warm-up (RUN-009) rolls back to IDLE. Stop: close measurement (last second, open
 become loss) -> flush summaries -> close the record file -> leave the group -> IDLE.
 A crashed thread (RCV-018) saves what it has, closes the files and ends in FAULT.
 Playback (VLC, player.py) joins with its own socket; this session never relays packets
-(05 4.2). It starts right after the join, the warm-up waits for its first frame
-(RCV-019), each second takes the player's own value (iptv 3.1), and it stops after the
-measurement is closed and before the group is left (CLAUDE.md stop order).
+(05 4.2), except in primed mode, where the receive thread hands each datagram at once to
+the player on 127.0.0.1 and never waits for it (user decision 2026-12-04, GAP-214).
+Playback starts right after the join, the warm-up waits for its first frame (RCV-019),
+each second takes the player's own value (iptv 3.1), and it stops after the measurement
+is closed and before the group is left (CLAUDE.md stop order).
 One session = one run: after it is stopped, a new run makes a new session (a restart
 would reuse the record file and restart elapsed time), so a second start is refused.
 
@@ -28,6 +30,7 @@ import contextlib
 import dataclasses
 import os
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -42,7 +45,6 @@ from core.blocks.host_counters import Deltas, nic_counters, udp_counters
 from core.blocks.leave_watch import FrameSource, LeaveResult, LeaveWatch, PacketSource
 from core.blocks.link_monitor import nic_of, read_station
 from core.blocks.m2u_check import M2uCounter, is_wireless
-from core.blocks.udp_prime import send_from_port
 from core.blocks.udp_receiver import UdpReceiver, clock_ns
 from core.desktop_jobs import DesktopJobs
 from core.events.bus import Event, EventBus, Level
@@ -67,6 +69,7 @@ from modules.iptv.warmup import START_MAX_S
 _mono = time.monotonic if sys.platform.startswith("linux") else time.perf_counter
 RECENT_1S = 5  # seconds each heartbeat carries (02 5 ``recent_1s``)
 CPU_BUSY_PCT = 90.0  # RCV-016 (05 4.2-1)
+RELAY_SNDBUF = 4 << 20  # primed relay to the player: ~1 s of UHD on loopback
 REJOIN_AFTER_S = 3  # seconds with nothing before the group is joined again
 CPU_BUSY_S = 10
 DESKTOP_WAIT_S = 5.0  # 03 F20 / RCV-010: Agent Desktop must be there to start playback
@@ -158,6 +161,9 @@ class ReceiverSession:
         self._recorder: Recorder | None = None
         self._summarizer = make_summarizer(cfg.cell_s)
         self._buf: deque[tuple[bytes, int]] = deque()
+        self._relay_sock: socket.socket | None = None  # primed: flow 0 to the player
+        self.relay_dropped = 0  # player copies not handed over (never the analyzer's)
+        self._relay_told = 0
         self._halt = threading.Event()
         self._threads: list[threading.Thread] = []
         self._lock = threading.Lock()  # summaries / last_1s readers
@@ -180,7 +186,7 @@ class ReceiverSession:
         self._watchers: list[threading.Thread] = []
         self._told_leave_unchecked = False
         self._success_timeout_s = float(DEFAULTS["S-47"])
-        self._evidence: Evidence | None = None  # S-30, made when measuring starts
+        self._evidence: Evidence | None = None  # S-30, made at the first second (warm-up)
 
     @property
     def _player_dir(self) -> Path:
@@ -317,11 +323,14 @@ class ReceiverSession:
     # ---------------------------------------------------------------- threads
 
     def _receive_loop(self, sock: UdpReceiver, stop: threading.Event) -> None:
+        relay = self._player_relay()
         try:
             while not self._halt.is_set() and not stop.is_set():
                 p = sock.receive(0.2)
                 if p is not None:
                     self._buf.append((p.data, p.arrival_ns))
+                    if relay is not None:
+                        self._relay(relay, p.data)
         except Exception as e:
             if not stop.is_set():  # a channel change closes its socket after stopping this
                 self._crash(e)
@@ -377,6 +386,11 @@ class ReceiverSession:
         sock = self._sock
         assert sock is not None
         ev = self._evidence
+        if ev is None and self._e0 is None:
+            # 2026-12-04 (R20261204-091537): made only when measuring began, the clip missed
+            # the first measured second, so a loss there had a clip saying "every RTP packet
+            # came" and no analysis; the warm-up now fills the clip's ring too
+            ev = self._evidence = self._make_evidence()
         got = 0
         while self._buf:
             data, t = self._buf.popleft()
@@ -390,6 +404,8 @@ class ReceiverSession:
             a.seq.close()
         was_measuring = a.measuring
         self._protect_measurement()
+        if self.relay_dropped > self._relay_told:
+            self._tell_relay_drops()
         if self.player is not None:
             self.player.data_flowing(got > 0)  # GAP-181: a still picture without packets
         play = self.player.take_second() if self.player is not None else None
@@ -412,7 +428,8 @@ class ReceiverSession:
                     self.cfg.build,
                     {"ch": self.cfg.ch, "group": f"{self.cfg.group}:{self.cfg.port}"},
                 )
-                self._evidence = self._make_evidence()
+                if self._evidence is None:
+                    self._evidence = self._make_evidence()
                 self._event("ZL-INFO", "info", "Warm-up done, measuring", a.startup.to_dict())
                 if self.flow.state is State.STARTING:
                     self.flow.move(State.RUNNING, reason="warm-up done")
@@ -829,8 +846,12 @@ class ReceiverSession:
         pb = self.cfg.playback or {}
         player_port = self.cfg.flow_port(1)
         primed = self.cfg.prime is not None and player_port is not None
-        return PlayerConfig(  # primed: unicast to its own port (iptv 4.5)
-            url=f"rtp://@:{player_port}" if primed else f"rtp://@{self.cfg.group}:{self.cfg.port}",
+        # primed: this PC relays flow 0 to the player on IPv4 loopback (GAP-214); "@:port"
+        # made mpv bind [::] only on Windows (IPv6-only there), so nothing reached it
+        return PlayerConfig(
+            url=f"rtp://@127.0.0.1:{player_port}"
+            if primed
+            else f"rtp://@{self.cfg.group}:{self.cfg.port}",
             work_dir=self._player_dir,
             nic=None if primed else nic_of(self.cfg.interface_ip),
             local_ip=None if primed else self.cfg.interface_ip,
@@ -857,6 +878,40 @@ class ReceiverSession:
 
     # ---------------------------------------------------------------- primed mode
 
+    def _player_relay(self) -> tuple[socket.socket, tuple[str, int]] | None:
+        """Primed mode with playback (2026-12-04, GAP-214): the player gets the analyzer's
+        datagrams from this PC (127.0.0.1 to its port), not a second unicast flow from the
+        sender. Two flows doubled the stream on the receiver's Wi-Fi (~70 Mbps at UHD), and
+        t460-rx lost one packet 2-11 s into 4 of 5 starts; with one flow, 0 of 5."""
+        port = self.cfg.flow_port(1)
+        if self.cfg.prime is None or self.cfg.playback is None or port is None:
+            return None
+        if self._relay_sock is None:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            with contextlib.suppress(OSError):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, RELAY_SNDBUF)
+            s.setblocking(False)  # the receive thread never waits for the player
+            self._relay_sock = s
+        return self._relay_sock, ("127.0.0.1", port)
+
+    def _relay(self, relay: tuple[socket.socket, tuple[str, int]], data: bytes) -> None:
+        """One datagram to the player, never blocking: a full buffer or a player that is
+        restarting drops the player's copy and counts it (the analyzer has it already)."""
+        try:
+            relay[0].sendto(data, relay[1])
+        except OSError:  # BlockingIOError (full), ConnectionResetError (no player yet), ...
+            self.relay_dropped += 1
+
+    def _tell_relay_drops(self) -> None:
+        """Once a minute at most: the player missed copies here, not on the network."""
+        n = self.relay_dropped
+        first = n > 0 and self._relay_told == 0
+        if first or (n > self._relay_told and self._tick_n % 60 == 0):
+            self._relay_told = n
+            self._event("ZL-INFO", "info", f"CH{self.cfg.ch}: the player missed {n} packets "
+                        "handed over on this PC (not a network loss)",
+                        {"relay_dropped": n})  # fmt: skip
+
     def _send_primes(self, stop: bool = False) -> None:
         """One prime per flow to P (opens the NAT filter) and Q (the sender learns the
         address): the analyzer from its own socket, the player through a raw socket
@@ -871,8 +926,8 @@ class ReceiverSession:
             for port in (int(x["q"]),) if stop else (int(x["p"]), int(x["q"])):
                 if x["f"] == 0:
                     self._sock.send_to(payload, dst, port)
-                elif self.cfg.playback is not None:
-                    send_from_port(self.cfg.interface_ip, int(x["r"]), dst, port, payload)
+                # the player's flow is not asked for: this PC relays flow 0 to the player
+                # (_player_relay, GAP-214), so the stream crosses the router once
 
     def _prime_loop(self) -> None:
         """3 more at 1 s, then every 10 s, until the receive threads stop (iptv 4.5)."""
@@ -885,9 +940,11 @@ class ReceiverSession:
             except OSError as e:  # keep trying; the sender stops after 30 s (SND-021)
                 self._event("ZL-RCV-024", "warn", f"CH{self.cfg.ch} prime not sent: {e}")
 
-    def _player_event(self, code: str, level: str, text: str) -> None:
+    def _player_event(
+        self, code: str, level: str, text: str, data: dict[str, Any] | None = None
+    ) -> None:
         lv: Level = "error" if level == "error" else "warn" if level == "warn" else "info"
-        self._event(code, lv, text, {"ch": self.cfg.ch})
+        self._event(code, lv, text, {"ch": self.cfg.ch, **(data or {})})
 
     def _stop_player(self) -> None:
         p = self.player
@@ -931,6 +988,9 @@ class ReceiverSession:
         if self._sock is not None:
             self._sock.close()
             self._sock = None
+        if self._relay_sock is not None:  # GAP-214
+            self._relay_sock.close()
+            self._relay_sock = None
 
     def _rollback(self) -> None:
         for t in self._threads:

@@ -69,6 +69,9 @@ def test_ports_payload_and_plan_rules() -> None:
     assert primed is not None and primed.primed and rules.probe_fallback(primed) is None
     assert rules.path_note(primed)["path"] == "primed"
     assert "not the real IPTV path" in rules.path_note(primed)["note"]
+    tabs = rules.probe_fallback(auto, why="multicast reached rx but not the Wi-Fi tablets t1")
+    assert tabs is not None and "no IGMP proxy" not in rules.path_note(tabs)["note"]
+    assert "(multicast reached rx but not the Wi-Fi tablets t1)" in rules.path_note(tabs)["note"]
     on = rules.validate({**base, "settings": {"S-18": "On"}})
     assert on.primed and rules.probe_fallback(on) is None
     off = rules.validate({**base, "settings": {"S-18": "Off"}})

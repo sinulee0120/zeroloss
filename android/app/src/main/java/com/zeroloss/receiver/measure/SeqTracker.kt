@@ -31,6 +31,9 @@ class SeqTracker(reorderWindowMs: Long = 1000) {
     private class Gap(val first: Long, val last: Long, val deadlineNs: Long, val missing: MutableSet<Long>)
 
     val stats = Stats()
+    /** The last packet's number when it was kept: null for a copy, a late one or one before the join (InOrder). */
+    var lastExt: Long? = null
+        private set
     private val windowNs = reorderWindowMs * NS_PER_MS
     private var periodMaxBurst = 0L
     private var ssrc: Long? = null
@@ -57,6 +60,7 @@ class SeqTracker(reorderWindowMs: Long = 1000) {
 
     /** Feed one RTP packet in arrival order. */
     fun onPacket(seq: Int, rtpTs: Long, ssrc: Long, arrivalNs: Long) {
+        lastExt = null
         advance(arrivalNs)
         if (this.ssrc == null) {
             this.ssrc = ssrc
@@ -168,6 +172,7 @@ class SeqTracker(reorderWindowMs: Long = 1000) {
     }
 
     private fun markReceived(ext: Long) {
+        lastExt = ext
         seen.add(ext)
         stats.received++
         prune()

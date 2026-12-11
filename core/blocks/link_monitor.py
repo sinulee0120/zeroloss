@@ -436,14 +436,27 @@ class LinkWatch:
             seen = self._wifi.get(now.nic)
             a, b = (seen.wifi if seen else None), now.wifi
             if seen is not None and a and b:
-                if a.bssid != b.bssid:
+                # 2026-12-03 (the Controller PC's Wi-Fi, 6 times "channel None -> 36"): a value
+                # one reading does not have (a missed read) is unknown, not a change
+                if _differ(a.bssid, b.bssid):
                     changes.append(Change(now.nic, "roam", seen, now))
-                if (a.channel, a.width_mhz, a.band) != (b.channel, b.width_mhz, b.band):
-                    changes.append(Change(now.nic, "wifi", seen, now))
+                if any(
+                    _differ(x, y)
+                    for x, y in (
+                        (a.channel, b.channel),
+                        (a.width_mhz, b.width_mhz),
+                        (a.band, b.band),
+                    )
+                ):
+                    changes.append(Change(now.nic, "wifi", seen, now))  # fmt: skip
             self._last[now.nic] = now
             if now.wifi:
                 self._wifi[now.nic] = now
         return changes
+
+
+def _differ(a: Any, b: Any) -> bool:
+    return a is not None and b is not None and a != b
 
 
 def gateway_of(nic: str, route: Path = Path("/proc/net/route")) -> str | None:

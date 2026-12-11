@@ -74,14 +74,31 @@ def trouble(rec: dict[str, Any]) -> list[str]:
 HELD_FACTOR = 3.0  # a pause this many times the usual time between arrivals
 
 
-BREATHE_EVERY = 500  # packets between short rests of a clip's work (receiverPC 2026-10-23)
+WORK_S = 0.002  # a clip's work goes on at most this long ...
+REST_S = 0.002  # ... then rests this long (receiverPC 2026-10-23; by time 2026-12-10)
+CLOCK_EVERY = 32  # packets between looks at the clock
+_rest = threading.local()
 
 
 def _breathe(i: int) -> None:
     """A clip is ~53 k packets of Python work; without rests it held the interpreter
-    ~1 s and the receiver's 1-second counts went uneven for ~10 s after each save."""
-    if i % BREATHE_EVERY == BREATHE_EVERY - 1:
-        time.sleep(0.0005)
+    ~1 s and the receiver's 1-second counts went uneven for ~10 s after each save.
+
+    2026-12-10 (R20261205-165529 .. -231659, the T460): a rest of 0.5 ms every 500 packets
+    still left each clip's second 7 short by 650-1700 packets, the next one over by as
+    many (no loss). On the T460 500 packets are ~30 ms of work; the receive thread gets
+    the interpreter back only every 5 ms switch then (one packet each), and 0.5 ms drains
+    a few dozen: it fell behind by half while the clip was made. Rests by time, whatever
+    the CPU: 2 ms of work, 2 ms for the receiving and the counting to catch up."""
+    if i % CLOCK_EVERY:
+        return
+    now = time.perf_counter()
+    since = getattr(_rest, "since", None)
+    if i == 0 or since is None:
+        _rest.since = now
+    elif now - since >= WORK_S:
+        time.sleep(REST_S)
+        _rest.since = time.perf_counter()
 
 
 def _behind() -> None:
@@ -394,7 +411,20 @@ FROZEN_BORDER = "drawbox=x=0:y=0:w=iw:h=ih:color=red@0.9:t=28"
 _FREEZE = re.compile(r"freeze_(start|end): ([\d.]+)")
 _DURATION = re.compile(r"Duration: (\d+):(\d+):([\d.]+)")
 
+# 2026-12-05 (R20261205-113841 tablet-2: "screen frozen 5.3 s" over a still studio logo
+# fading to black, packets clean): a still scene is a held picture to freezedetect. The
+# frame marker (bottom-left, digits and the bit row, iptv 3.4) changes every frame, so a
+# stretch is frozen only when this corner is still too. A source without the marker
+# loses nothing: the corner is then picture, still whenever the whole is
+MARKER_CORNER = "crop=iw*0.25:ih*0.12:0:ih*0.88"
+
 ScreenRender = Callable[[Path, Path, float], dict[str, Any]]
+
+
+def both(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The stretches inside one of ``a`` and one of ``b`` at once (FREEZE_MIN_S or longer)."""
+    out = [(max(x0, y0), min(x1, y1)) for x0, x1 in a for y0, y1 in b]
+    return [(s, e) for s, e in out if e - s >= FREEZE_MIN_S]
 
 
 def screen_freezes(text: str, length_s: float) -> list[tuple[float, float]]:
@@ -436,18 +466,24 @@ def screen_render(procs_dir: Path, ffmpeg: str, crop: str, length_s: float = 0.0
 
     from core.blocks.process_runner import NO_WINDOW
 
-    def render(video: Path, jpg: Path, at_s: float) -> dict[str, Any]:
+    def freezes(vf: str, video: Path) -> list[tuple[float, float]] | None:
         argv = [ffmpeg, "-hide_banner", "-nostats", "-i", str(video), "-vf",
-                f"{crop},freezedetect=n={FREEZE_NOISE_DB}dB:d={FREEZE_MIN_S}", "-map", "0:v",
+                f"{vf},freezedetect=n={FREEZE_NOISE_DB}dB:d={FREEZE_MIN_S}", "-map", "0:v",
                 "-f", "null", "-"]  # fmt: skip
         if sys.platform.startswith("linux"):
             argv = ["nice", "-n", "19", *argv]
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=120,
                                   check=False, creationflags=NO_WINDOW)  # fmt: skip
-            frozen = screen_freezes(done.stderr, length_s)
+            return screen_freezes(done.stderr, length_s)
         except (OSError, subprocess.SubprocessError):
-            frozen = []
+            return None
+
+    def render(video: Path, jpg: Path, at_s: float) -> dict[str, Any]:
+        whole = freezes(crop, video) or []
+        corner = freezes(f"{crop},{MARKER_CORNER}", video) if whole else []
+        # the corner pass failed: keep the whole picture's (no freeze is lost to it)
+        frozen = whole if corner is None else both(whole, corner)
         start = max(0.0, at_s - 1.0)  # the grid's own window (ffmpeg_render)
         boxes = ",".join(f"{FROZEN_BORDER}:enable='between(t,{a - start:.2f},{b - start:.2f})'"
                          for a, b in frozen if b > start)  # fmt: skip

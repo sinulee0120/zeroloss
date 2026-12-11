@@ -148,6 +148,10 @@ def test_refusals(dep: Any, zlm: Path) -> None:
 def test_silent_node_is_restarted_with_a_note(dep: Any) -> None:
     """SYS-009: 10 s (here 1 s) without an answer -> restart, count, note for the node."""
     d, node, c = dep
+    end = time.monotonic() + 5  # the watch has seen it answer (a node still starting waits)
+    while not c.call("GET", "/v1/deployer/health")["data"]["agent"]["responding"]:
+        assert time.monotonic() < end
+        time.sleep(0.1)
     node.answering = False
     end = time.monotonic() + 15
     while node.restarts == 0:
@@ -225,3 +229,29 @@ def test_tools_come_as_debs_and_apt_puts_them_in_offline(
     assert argv[:2] == ["apt-get", "install"] and sum(a.endswith(".deb") for a in argv) == 2
     assert node.restarts == 0 and list(d.layout.incoming.iterdir()) == []
     assert not (d.layout.deployer / "tools").exists()  # the unpacked files are gone
+
+
+def test_a_node_still_starting_is_not_killed(tmp_path: Path) -> None:
+    """2026-12-03 receiverPC: at the T460's boot the Deployer killed the node 12 s after it
+    started ("not answering for 10 s"); the node had not answered yet, it was starting."""
+    node = FakeNode()
+    node.answering = False  # still starting: no answer yet
+    try:
+        layout = Layout(tmp_path / "data", tmp_path / "mods")
+        d = Deployer(layout, AgentLink(node, node.port, come_back_s=5), "127.0.0.1", 0,
+                     build="20260925.1200", watch_s=0.5, poll_s=0.1, start_grace_s=3.0)  # fmt: skip
+        d.start()
+        try:
+            time.sleep(1.5)  # three times the 10 s rule (here 0.5 s)
+            assert node.restarts == 0
+            node.answering = True  # the first answer: the 10 s rule from now on
+            time.sleep(0.4)
+            node.answering = False
+            end = time.monotonic() + 5
+            while node.restarts == 0:
+                assert time.monotonic() < end, "a node that answered and then hung is restarted"
+                time.sleep(0.05)
+        finally:
+            d.stop()
+    finally:
+        node.close()

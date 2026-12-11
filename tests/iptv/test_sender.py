@@ -296,6 +296,27 @@ def test_a_slow_second_is_cleared_when_the_rate_is_right_again(tmp_path: Path) -
     assert not row["active"] and row["count"] == 2
 
 
+def test_a_slow_second_the_next_one_makes_up_is_the_monitors_window(tmp_path: Path) -> None:
+    """2026-12-10 (R20261205-144516 CH2): 34.56 then 35.23 of 35.00 Mb/s while every
+    receiver got its usual count; one SND-017 made the report say "Sending fell behind
+    for a moment". tsp's monitor counts its own 1-second window; the pacer sends evenly."""
+    got: list[Event] = []
+    bus = EventBus()
+    bus.subscribe(got.append)
+    s = SenderSession(cfg(tmp_path / "ch1.ts", 1), tmp_path, bus)
+    log = _Rates([10_000_000], [9_874_000], [10_066_000], [10_000_000])
+    s._runner, s._log = _Running(), log  # type: ignore[assignment]
+    s._watch_pace = s._watch_shaper = lambda: None  # type: ignore[method-assign]
+    for _ in range(4):
+        assert s._watch_once()
+    assert got == []
+    log.rates = [[9_850_000], [10_000_000]]  # not made up: told a second late
+    for _ in range(2):
+        assert s._watch_once()
+    assert [x.code for x in got] == ["ZL-SND-017", "ZL-INFO"]
+    assert "9.85 of 10.00 Mbps" in got[0].text
+
+
 @live
 @settings(max_examples=4, deadline=None)
 @given(ops=st.lists(st.sampled_from(["start", "stop", "wait"]), max_size=6))

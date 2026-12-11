@@ -187,3 +187,22 @@ def test_flood_time_ratio_and_speed_over_100_hours() -> None:
     assert _t.monotonic() - t0 < 2.0
     assert s["total"] == 300 and s["per_10_min_max"] == 151  # 0..600 s both ends included
     assert 0.003 < s["flood_time_ratio"] < 0.01  # about 30 min of 100 h
+
+
+def test_a_tests_end_and_its_recovery_do_not_stay_open() -> None:
+    """2026-12-03 user ("이전꺼는 왜 남아있는거야? 그것도 문제네"): after a Controller crash the
+    nodes' CTL-008 and the recovery's CTL-003 came once the test was over and stayed open
+    over the next ones ("3 problems")."""
+    from controller.problems import ProblemBoard
+    from core.events.bus import Event
+
+    board = ProblemBoard()
+    board(Event("ZL-CTL-003", "warn", "recovery report made", data={"run_id": "R1"}))
+    board.end_run("R1")
+    board(Event("ZL-CTL-008", "warn", "Safe stop", device="t460-rx", data={"run_id": "R1"}))
+    board(Event("ZL-SYS-010", "warn", "Storage low", device="t460-rx", data={"run_id": "R1"}))
+    snap = board.snapshot()
+    open_codes = sorted(p["code"] for p in snap["problems"] if p["active"])
+    assert open_codes == ["ZL-SYS-010"]  # a real warning between tests stays open
+    assert snap["counts"] == {"error": 0, "warn": 1}
+    assert {p["code"] for p in snap["problems"]} == {"ZL-CTL-003", "ZL-CTL-008", "ZL-SYS-010"}

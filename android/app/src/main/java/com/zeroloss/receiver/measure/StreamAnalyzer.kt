@@ -15,6 +15,8 @@ class StreamAnalyzer(val ch: Int, reorderWindowMs: Long = 1000) {
     val seq = SeqTracker(reorderWindowMs)
     val jitter = JitterCalc()
     val ts = TsAnalyzer()
+    private val order = InOrder<Pair<ByteArray, Long>>(reorderWindowMs) // (TS payload copy, arrival ns)
+    private var fedNs: Long? = null // arrival of the last datagram TS was fed
     private var lastArrivalNs: Long? = null
     var notRtp = 0L
         private set
@@ -57,18 +59,35 @@ class StreamAnalyzer(val ch: Int, reorderWindowMs: Long = 1000) {
             return
         }
         if (firstPacketNs == null) firstPacketNs = arrivalNs
-        val thrown = seq.stats.duplicates + seq.stats.lateDiscarded
+        val restarts = seq.stats.segmentRestarts
         seq.onPacket(h.seq, h.timestamp, h.ssrc, arrivalNs)
         jitter.onPacket(h.timestamp, h.ssrc, arrivalNs, discontinuity = h.marker)
         transit(h.ssrc, h.timestamp, arrivalNs)
-        val last = lastArrivalNs
-        if (last != null && arrivalNs - last > STOPPED_NS) ts.resync(arrivalNs) // the stream was gone
+        if (seq.stats.segmentRestarts != restarts) feedTs(order.flush()) // the old source's last ones
         // a copy the RTP layer threw away is not fed to TS again (2026-11-27: one duplicate
-        // made one CC error, a yellow cell with no loss; same as the PC analyzer)
-        if (seq.stats.duplicates + seq.stats.lateDiscarded == thrown) {
-            ts.feed(data, h.payloadOffset, h.payloadEnd, arrivalNs)
+        // made one CC error, a yellow cell with no loss; same as the PC analyzer); and TS
+        // gets them in RTP order, after the reorder window (2026-12-05, 20 GAP-233)
+        val ext = seq.lastExt
+        if (ext != null) {
+            if (order.takesDirect(ext)) {
+                feedTs(data, h.payloadOffset, h.payloadEnd, arrivalNs)
+            } else {
+                val payload = data.copyOfRange(h.payloadOffset, h.payloadEnd) // the buffer is reused
+                feedTs(order.push(ext, Pair(payload, arrivalNs), arrivalNs))
+            }
         }
         lastArrivalNs = arrivalNs
+    }
+
+    private fun feedTs(items: List<Pair<ByteArray, Long>>) {
+        for ((payload, at) in items) feedTs(payload, 0, payload.size, at)
+    }
+
+    private fun feedTs(data: ByteArray, offset: Int, end: Int, arrivalNs: Long) {
+        val last = fedNs
+        if (last != null && arrivalNs - last > STOPPED_NS) ts.resync(arrivalNs) // the stream was gone
+        ts.feed(data, offset, end, arrivalNs)
+        fedNs = arrivalNs
     }
 
     private fun transit(ssrc: Long, ts: Long, arrivalNs: Long) {
@@ -91,8 +110,11 @@ class StreamAnalyzer(val ch: Int, reorderWindowMs: Long = 1000) {
     /** Close one second (the caller's 1 s tick) into a record; null before any packet. */
     fun second(nowNs: Long): JSONObject {
         seq.advance(nowNs)
-        // TR 101 290 time limits by arrival; a stream that stopped is said by rx 0, not P1
-        lastArrivalNs?.let { if (nowNs - it <= STOPPED_NS) ts.checkTimeouts(it) }
+        feedTs(order.release(nowNs)) // the gaps given up just now
+        // TR 101 290 time limits by arrival; a stream that stopped is said by rx 0, not P1.
+        // Judged at what TS has seen: the rest is held for the reorder window
+        val fed = fedNs
+        lastArrivalNs?.let { if (nowNs - it <= STOPPED_NS && fed != null) ts.checkTimeouts(fed) }
         val s = seq.stats
         val c = ts.counters
         val now = Totals(

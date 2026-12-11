@@ -61,6 +61,7 @@ class FakeLauncher(Launcher):
         self.node, self.plan = node, list(plan)
         self.launched: list[tuple[str, bytes]] = []
         self.fail_launch = False
+        self.log_text = "Unpacking zeroloss-agent ...\ndpkg: error processing package\n"
 
     def fields(self, deb: Path, name: str = "") -> dict[str, str]:
         text = deb.read_text(encoding="utf-8")
@@ -71,7 +72,7 @@ class FakeLauncher(Launcher):
             raise DeployError("INS-028", "The install could not be started", "systemd-run: no")
         self.launched.append((job_id, deb.read_bytes()))
         code, build = self.plan.pop(0)
-        log.write_text("Unpacking zeroloss-agent ...\ndpkg: error processing package\n")
+        log.write_text(self.log_text)
         if code is not None:
             status.write_text(f"{code}\n")
         self.node.build = build
@@ -148,6 +149,26 @@ def test_going_back_fails_too(tmp_path: Path) -> None:
     up.resume()
     doc = up.record()
     assert doc is not None and doc["state"] == "failed" and "going back" in doc["why"]
+    assert left(up, layout) == ["current.deb"]
+
+
+def test_dpkg_busy_to_the_end_changes_nothing(tmp_path: Path) -> None:
+    """2026-12-10 (the T460 after a boot): unattended-upgrade held the dpkg database lock;
+    going back met the same lock and the update said "failed, could not go back, install
+    again over SSH" while the PC ran the old build, untouched."""
+    up, _node, launcher, layout = make(tmp_path, [(2, OLD)])
+    launcher.log_text = (
+        "dpkg: error: dpkg database lock was locked by another process with pid 38106\n"
+        "Note: removing the lock file is always wrong, can damage the locked area\n"
+        "and the entire system. See <https://wiki.debian.org/Teams/Dpkg/FAQ#db-lock>.\n"
+    )
+    up.start(open_package(node_zlp(tmp_path)))
+    assert "dpkg busy" in (up.resume() or "")
+    doc = up.record()
+    assert doc is not None and doc["state"] == "rolled_back"
+    assert "nothing was changed" in doc["why"]
+    assert len(launcher.launched) == 1  # no going back: nothing was installed
+    assert (up.folder / "current.deb").read_bytes() == deb_bytes(OLD)
     assert left(up, layout) == ["current.deb"]
 
 
@@ -234,7 +255,9 @@ def fake_bin(folder: Path, dpkg_fails_with_lock: int, final_code: int) -> Path:
         "#!/bin/sh\n"
         f'n=$(cat {count}); echo $((n+1)) > {count}\n'
         f'if [ "$n" -lt {dpkg_fails_with_lock} ]; then\n'
-        '  echo "dpkg: error: dpkg frontend lock was locked by another process"; exit 2; fi\n'
+        # 2026-12-10: a PC in another language says it in its own words (not matched)
+        '  if [ "$LC_ALL" = C ]; then echo "dpkg: error: dpkg frontend lock was locked"; '
+        'else echo "dpkg: 오류: 다른 프로세스가 잠금"; fi; exit 2; fi\n'
         f'echo "Setting up zeroloss-agent ($1): unlocking nothing"; exit {final_code}\n'
     )  # fmt: skip
     (folder / "systemctl").write_text(f'#!/bin/sh\necho "$@" > {folder}/systemctl.args\n')

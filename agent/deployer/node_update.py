@@ -34,7 +34,14 @@ EXIT_WAIT_S = 600.0  # the install job's exit code (06 11.5: at most 10 minutes)
 NODE_WAIT_S = 60.0  # the node answers with the new build
 LOCK_TRIES, LOCK_WAIT_S = 20, 30  # INS-011: 30 s apart, up to 10 minutes
 SERVICES = "zeroloss-deployer.service zeroloss-agent.service"
-LOCKED = "frontend lock|database is locked|lock-frontend"  # dpkg busy (INS-011), not a fault
+# dpkg busy (INS-011), not a fault. 2026-12-10 (the T460 after a boot, update to 2036):
+# unattended-upgrade held the database lock; dpkg 1.22 said "dpkg database lock was locked
+# by another process with pid N" (receiverPC), which no pattern matched, so the job ended
+# in 1 s and going back failed the same way. dpkg runs with LC_ALL=C too (that PC is in
+# Korean; these lines are not translated yet, later ones may be)
+LOCKED = (
+    "frontend lock|database lock|database is locked|lock-frontend|locked by another process|db-lock"
+)
 FINAL = ("done", "rolled_back", "failed")
 SETUP = "the setup"  # the Windows installer (Inno Setup) and its exit codes
 SETUP_EXIT = {
@@ -48,7 +55,7 @@ def job_script(tries: int = LOCK_TRIES, wait_s: float = LOCK_WAIT_S) -> str:
     """The install job: ``$1`` package, ``$2`` log, ``$3`` exit code file. Only fixed
     paths reach the command line (11.7: no command execution over 10991)."""
     return (
-        'i=0; while :; do dpkg -i "$1" >"$2" 2>&1; c=$?; '
+        'i=0; while :; do LC_ALL=C dpkg -i "$1" >"$2" 2>&1; c=$?; '
         f'[ $c -ne 0 ] && grep -qiE "{LOCKED}" "$2" && [ $i -lt {tries} ] || break; '
         f"i=$((i+1)); sleep {wait_s:g}; done; "
         f'echo $c >"$3.tmp"; mv "$3.tmp" "$3"; systemctl start {SERVICES}'
@@ -245,6 +252,19 @@ class NodeUpdate:
             self._finish(doc, "done", None)
             self._after()
             return f"node update {job} done: {doc['to_build']}"
+        if (
+            code
+            and re.search(LOCKED, tail, re.IGNORECASE)
+            and self._node_answers(doc["from_build"])
+        ):
+            # 2026-12-10 (the T460 after a boot): dpkg was busy past every retry, so nothing
+            # was installed; going back met the same lock and the update said "failed,
+            # could not go back, install again over SSH" while the PC ran the old build
+            self._clean()
+            busy = f"{why}; dpkg was busy with another program, nothing was changed"
+            self._finish(doc, "rolled_back", busy)
+            self._after()
+            return f"node update {job} not done (dpkg busy): still {doc['from_build']}"
         previous = self._file("previous")
         if not previous.is_file():
             self._clean()

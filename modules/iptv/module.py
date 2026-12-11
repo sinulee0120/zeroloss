@@ -449,6 +449,15 @@ class IptvModule:
             except TabletError:
                 return None
             if not on:
+                # 2026-12-10 (R20261210-205154): tablet-1 was on no Wi-Fi after the router
+                # moved its channel; the start said only "no video after warm-up". The
+                # Controller names a node's event by data.device (else it is the PC's)
+                self.node.bus.publish(Event(
+                    "ZL-TAB-005", "warn",
+                    f"{device}: not connected to any Wi-Fi, so it will get no video. No test "
+                    "Wi-Fi is set, so ZeroLoss does not connect it: connect it on the tablet, "
+                    "or set the Test Wi-Fi.", device=device,
+                    data={"device": device}))  # fmt: skip
                 return None
             # an open network (the router's TV SSID) is joined again with no password
             # (receiverPC 2026-10-31: Android will not go back to it by itself)

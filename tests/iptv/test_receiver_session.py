@@ -286,3 +286,83 @@ def test_the_warm_up_waits_for_steady_playback(tmp_path: Path, bus: Any) -> None
     shown.first_frame = True
     got = [second("drop") for _ in range(sm.SETTLE_MAX_S + 1)]
     assert got == [False] * sm.SETTLE_MAX_S + [True]  # a PC that never plays cleanly
+
+
+def test_the_relay_to_the_player_never_holds_up_the_analyzer(tmp_path: Path, bus: Any) -> None:
+    """GAP-214 (user decision 2026-12-04): a primed PC receiver hands each datagram to its
+    player on 127.0.0.1. A player that does not read, or is not there, must never make the
+    receive thread wait: its copy is dropped and counted, the analyzer gets every packet."""
+    b, got = bus
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    listener.bind(("127.0.0.1", 0))  # a player that never reads
+    prime = {
+        "sender_ip": "127.0.0.1",
+        "flows": [
+            {"f": 0, "p": 1, "q": 2, "r": 3},
+            {"f": 1, "p": 4, "q": 5, "r": listener.getsockname()[1]},
+        ],
+    }
+    s = session(tmp_path, b, next(_ports), prime=prime, playback={"player": "mpv"})
+    relay = s._player_relay()
+    assert relay is not None and relay[1] == ("127.0.0.1", listener.getsockname()[1])
+    assert relay[0].getblocking() is False
+
+    data = b"\x80" * 1328
+    t0 = time.monotonic()
+    for _ in range(20000):  # ~26 MB into a 4 KB buffer nobody reads
+        s._relay(relay, data)
+    assert time.monotonic() - t0 < 5, "the receive thread waited for the player"
+
+    class Full:
+        def sendto(self, d: bytes, addr: Any) -> int:
+            raise BlockingIOError(11, "would block")
+
+    class Packets:  # the analyzer's socket: 500 packets, then the receive loop is stopped
+        def __init__(self, stop: threading.Event) -> None:
+            self.n, self.stop = 0, stop
+
+        def receive(self, timeout: float) -> Any:
+            self.n += 1
+            if self.n > 500:
+                self.stop.set()
+                return None
+            return type("P", (), {"data": data, "arrival_ns": self.n})()
+
+    before = s.relay_dropped
+    s._relay_sock = Full()  # type: ignore[assignment]
+    stop = threading.Event()
+    s._receive_loop(Packets(stop), stop)  # type: ignore[arg-type]
+    assert len(s._buf) == 500 and s.relay_dropped - before == 500
+    s._tell_relay_drops()
+    assert any("not a network loss" in e.text for e in got)
+    listener.close()
+    s._relay_sock = None
+
+
+def test_without_playback_or_prime_there_is_no_relay(tmp_path: Path, bus: Any) -> None:
+    b, _ = bus
+    flows = {"sender_ip": "127.0.0.1", "flows": [{"f": 0, "p": 1, "q": 2, "r": 3},
+                                                  {"f": 1, "p": 4, "q": 5, "r": 6}]}  # fmt: skip
+    assert session(tmp_path, b, next(_ports), prime=flows)._player_relay() is None
+    assert session(tmp_path, b, next(_ports), playback={"player": "mpv"})._player_relay() is None
+
+
+def test_the_evidence_clip_holds_the_warm_up_and_the_first_measured_second(
+    tmp_path: Path, bus: Any
+) -> None:
+    """2026-12-04 (R20261204-091537): the clip was made when measuring began, so a loss in
+    the first measured second had a clip without it ("every RTP packet came", no analysis).
+    The clip's ring now fills from the first second: it holds the warm-up too."""
+    b, _ = bus
+    port = next(_ports)
+    s = session(tmp_path, b, port)
+    with Sender(port, 8):
+        s.start()
+        assert wait_state(s, State.RUNNING)
+        time.sleep(2)
+        s.stop()
+    measured = sum(r["rx"] for r in records(tmp_path) if r["type"] == "s")
+    ev = s._evidence
+    assert ev is not None
+    assert len(ev._ring) > measured  # everything the 8 s sent, warm-up included

@@ -1150,24 +1150,29 @@ def test_auto_without_a_nat_does_not_prime(
     assert e.value.code == "ZL-NET-003" and not tsp_running()
 
 
-def test_primed_with_playback_needs_the_raw_prime(lab: Any, hd_file: Path) -> None:
-    """The player's prime leaves from its port by a raw socket (CAP_NET_RAW): without
-    the right the start fails cleanly with RCV-024; with it the test runs."""
-    import socket as s
-
-    try:
-        s.socket(s.AF_INET, s.SOCK_RAW, s.IPPROTO_RAW).close()
-        allowed = True
-    except PermissionError:
-        allowed = False
+def test_primed_playback_gets_the_analyzers_flow_from_this_pc(lab: Any, hd_file: Path) -> None:
+    """2026-12-04 (GAP-214): the player had its own unicast flow from the sender, so the
+    stream crossed the receiver's Wi-Fi twice (t460-rx lost a packet in 4 of 5 starts;
+    0 of 5 with playback off). Now only flow 0 is asked for and this PC relays it to the
+    player: the sender's player flow gets no prime and sends nothing, the player plays,
+    and no raw socket (CAP_NET_RAW) is needed any more."""
     _, rc, _ = lab
-    if allowed:
-        rc.start(primed_plan(hd_file, "On", playback="On", duration=600))
-        rc.stop()
-    else:
-        with pytest.raises(ZlError) as e:
-            rc.start(primed_plan(hd_file, "On", playback="On"))
-        assert e.value.code == "ZL-RCV-024"
+    rc.start(primed_plan(hd_file, "On", playback="On", duration=600))
+    end = time.monotonic() + 20
+    while True:
+        row = rc.status()["devices"]["local"]["module_data"]
+        flows = {c["prime"]["flow"]: c for c in row["sender"]["channels"]}
+        rx = row["receivers"][0]
+        pb = (rx.get("last_1s") or {}).get("pb")
+        if pb == "ok" or time.monotonic() > end:
+            break
+        time.sleep(0.5)
+    assert flows[0]["prime"]["primes"] > 0 and flows[0]["prime"]["dest"]  # sending to us
+    assert flows[1]["prime"]["primes"] == 0 and flows[1]["prime"]["dest"] is None
+    assert flows[1]["state"] == "STARTING"  # waits for a prime that never comes: sends nothing
+    assert pb == "ok", rx.get("last_1s")
+    r = rc.stop()
+    assert r["devices"][0]["loss_total"] == 0
     assert rc.state is RunState.IDLE and not tsp_running() and not player_running()
 
 

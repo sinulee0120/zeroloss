@@ -376,11 +376,13 @@ class Node:
                 self.links = links
                 for c in changes:
                     ev = link_event(c)
-                    if self.role == "controller" and ev.level == "error":
+                    if self.role == "controller" and ev.level in ("error", "warn"):
                         # the Controller PC's own card (its internet Wi-Fi): its events
                         # reach the bus directly, not through the forwarding that softens
                         # a PC's non-test cards -- 2026-10-23 "Link Wi-Fi went down" errors
-                        # 5x during a test run the Controller PC was not measured in
+                        # 5x during a test run the Controller PC was not measured in;
+                        # 2026-12-04 its Wi-Fi changing networks stayed two warnings open
+                        # for hours ("Wi-Fi moved to another access point", NET-016/017)
                         ev = Event(ev.code, "info", f"{ev.text} (this Controller PC, only noted)",
                                    data=ev.data)  # fmt: skip
                     self.bus.publish(ev)
@@ -1121,10 +1123,19 @@ def link_event(c: Change) -> Event:
     if c.kind == "roam":
         text = f"{c.nic} moved to another access point: {a and a.bssid} -> {b and b.bssid}"
         return Event("ZL-NET-017", "warn", text, data=data)
-    text = (
-        f"{c.nic} Wi-Fi changed: channel {a and a.channel} -> {b and b.channel}, "
-        f"{a and a.width_mhz} -> {b and b.width_mhz} MHz, {a and a.band} -> {b and b.band}"
-    )
+    # 2026-12-04: "Wi-Fi Wi-Fi changed: channel 36 -> 1, None -> None MHz, ..." -- the card
+    # is named "Wi-Fi" on Windows, and unknown or unchanged values said nothing
+    parts = [
+        f"{label} {x} -> {y}{unit}"
+        for label, x, y, unit in (
+            ("channel", a and a.channel, b and b.channel, ""),
+            ("width", a and a.width_mhz, b and b.width_mhz, " MHz"),
+            ("band", a and a.band, b and b.band, ""),
+        )
+        if x is not None and y is not None and x != y
+    ]
+    head = "Wi-Fi changed" if c.nic.lower() in ("wi-fi", "wifi") else f"{c.nic} Wi-Fi changed"
+    text = f"{head}: {', '.join(parts) or 'its connection'}"
     return Event("ZL-NET-016", "warn", text, data=data)
 
 

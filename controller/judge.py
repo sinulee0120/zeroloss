@@ -6,16 +6,33 @@ module's rules through ``run_entry``; combining colors is the shared ``color_jud
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from typing import Any
 
 from core.blocks.color_judge import Color, Verdict, final_verdict
+
+TAIL_S = 30  # the last seconds before the stop: a receiver may not have sent them yet
 
 
 def in_plan(summary: dict[str, Any], planned_s: float) -> bool:
     """05 5.4 (GAP-105 3): a cell that starts at or after the planned end is the tail of
     the stop, not part of the test."""
     return float(summary.get("start_elapsed_s") or 0) < planned_s
+
+
+def missing_cells(
+    pieces: list[dict[str, Any]], cell_s: int, measured_s: float, planned_s: float
+) -> list[int]:
+    """05 5.3 grey "보고 누락, 장비 끊김" (2026-12-04 kill test, R20261204-223004: a tablet
+    whose app stopped 3 min in had one cell, the others two, and no grey: a test that ran
+    its full time would have been PASS). The cells of the measured time no piece of this
+    receiver covers; the last ``TAIL_S`` before the stop are not asked for."""
+    if cell_s <= 0:
+        return []
+    end = min(measured_s, planned_s) - TAIL_S
+    have = {int(s.get("index") or 0) for s in pieces}
+    return [i for i in range(0, max(0, math.ceil(end / cell_s))) if i not in have]
 
 
 def judge_run(
@@ -54,6 +71,14 @@ def judge_run(
                 }
             )
             all_colors.append(color)
+        cell_s = int(getattr(plan, "cell_s", 0) or 0)
+        for i in missing_cells(pieces, cell_s, measured_s, planned_s):
+            cells.append({"index": i, "start_elapsed_s": i * cell_s, "duration_s": 0,
+                          "partial": True, "color": Color.GREY.value,
+                          "reasons": ["no data: nothing came from this receiver"],
+                          "values": []})  # fmt: skip
+            all_colors.append(Color.GREY)
+        cells.sort(key=lambda c: int(c["index"] or 0))
         ok, why_min = rules.receiver_minimum_met(pieces)
         if not ok:
             too_little = True

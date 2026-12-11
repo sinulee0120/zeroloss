@@ -56,6 +56,18 @@ def test_a_tablets_frozen_screen_is_found_in_freezedetects_lines() -> None:
     assert screen_freezes(open_end, 0.0) == [(4.9081, 8.12)]
 
 
+def test_a_still_scene_is_not_a_frozen_screen() -> None:
+    """R20261205-113841 tablet-2: a still studio logo fading to black was "screen frozen
+    5.3 s" with clean packets. Frozen only where the frame-marker corner is still too."""
+    from modules.iptv.receiver.evidence import both
+
+    whole = [(0.21, 2.74), (3.24, 5.98)]  # the picture held (the scene)
+    assert both(whole, []) == []  # the marker kept counting: not frozen
+    assert both(whole, [(0.0, 6.0)]) == whole  # the marker stopped too: frozen
+    assert both(whole, [(2.5, 3.5)]) == []  # overlaps shorter than 0.4 s do not count
+    assert both([(1.0, 5.0)], [(2.0, 3.0), (4.0, 6.0)]) == [(2.0, 3.0), (4.0, 5.0)]
+
+
 def test_a_sender_window_reaches_two_seconds_before_and_four_after(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

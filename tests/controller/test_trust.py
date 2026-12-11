@@ -96,3 +96,18 @@ def test_the_top_bar_mark_while_a_test_runs() -> None:
     dead = Status(True, run={"state": "RUNNING"},
                   problems={"problems": [problem("ZL-RCV-020", "rx", "error")]})  # fmt: skip
     assert trust_mark(dead)[:2] == ("✖ Not OK", "red")  # type: ignore[index]
+
+
+def test_a_recovered_run_still_says_whether_to_trust_it() -> None:
+    """2026-12-03 (R20261203-201954, the Controller killed mid-test): the recovery report had
+    no F25 line; its problem board was gone with the crashed service, so the run's own
+    events.log gives the problems."""
+    from controller.run import _problems_of
+
+    events = [{"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx"},
+              {"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx"},
+              {"code": "ZL-INFO", "level": "info", "device": "t460-rx"}]  # fmt: skip
+    rows = _problems_of(events)
+    assert rows == [{"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx"}]
+    t = measurement_trust({"problems": rows}, cells())
+    assert t["level"] == "bad" and "A PC's CPU was busy (t460-rx)" in (line(t) or "")

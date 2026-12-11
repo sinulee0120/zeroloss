@@ -515,7 +515,7 @@
   "ZL-RCV-020": {
    "what": "Player is not playing",
    "why": "The player shows no new frames; measuring goes on.",
-   "fix": "Nothing needed first: it is restarted. If it keeps happening, check the receiver PC."
+   "fix": "Nothing needed first: the player is restarted. If Agent Desktop was closed, start it again on the receiver PC (it starts by itself only at login). If it keeps happening, check the receiver PC."
   },
   "ZL-RCV-021": {
    "what": "Evidence capture reduced to protect playback",
@@ -729,7 +729,7 @@
   },
   "ZL-SND-017": {
    "what": "Sending is slower than set",
-   "why": "The rate was more than 1% low, or gaps of 50 ms or more.",
+   "why": "The rate was more than 1% low and the next second did not make it up, or gaps of 50 ms or more.",
    "fix": "Check the sender PC's load and link."
   },
   "ZL-SND-018": {

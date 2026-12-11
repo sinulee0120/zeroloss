@@ -175,4 +175,9 @@ class DesktopJobs:
                 "One Agent Desktop per PC (03 F20).", "Close the other one.",
                 detail=f"connected: {self._desktop}",
             )  # fmt: skip
+        if self._desktop not in (None, desktop_id):
+            # a new Desktop (started again after it died, GAP-224) numbers its seconds
+            # from 1: the last one's count would hide them until it passed it (hours)
+            for s in self._state.values():
+                s.last_seq, s.seconds = -1, []
         self._desktop, self._seen_at = desktop_id, now

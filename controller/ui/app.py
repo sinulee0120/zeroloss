@@ -12,6 +12,7 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from controller.ui.main_window import MainWindow
+from core.blocks.screen_on import WinScreen
 from core.node import LOCAL_PORT
 from core.ui_qt.palette import apply_palette
 from core.ui_qt.screen import prepare_hidpi
@@ -27,7 +28,14 @@ def main(argv: list[str] | None = None) -> int:
     win = MainWindow(args.port)
     win.start()
     win.show()
-    return app.exec()
+    screen = WinScreen() if sys.platform == "win32" else None  # GAP-225: no idle lock
+    if screen is not None:
+        screen.check()
+    try:
+        return app.exec()
+    finally:
+        if screen is not None:
+            screen.release()
 
 
 if __name__ == "__main__":

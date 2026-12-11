@@ -14,6 +14,7 @@ silently left out.
 from __future__ import annotations
 
 import itertools
+import math
 import statistics
 from dataclasses import dataclass
 from typing import Any
@@ -29,10 +30,15 @@ NOT_FETCHED = "1-second records not fetched yet"
 OTHER_MIN_B = 125_000  # R-17: other apps' bytes in a second at least 1 Mbps ...
 OTHER_TIMES = 3  # ... and this many times the tablet's usual
 OTHER_LATE_S = 3  # the app counts traffic up to this late (OtherTraffic.WINDOW - 1)
+HOLD_RARE_N = 2  # R-26: a receiver with this few other hold episodes has rare ones
 HOLD_MS = 60.0  # R-26: a second's delay this far over its 10 s floor: the Wi-Fi held it
 HOLD_WITHIN_S = 2  # ... and a loss counted this soon after (the 1 s reorder window)
 BEACON_MS = 102.4  # 100 TU, the usual Wi-Fi beacon interval
 HOLD_MAX_MS = 2.5 * BEACON_MS  # longer is a stall (a scan, a lost link), not power save
+STALL_BEFORE_S = 5  # R-26: a second with no packets this soon before the loss: a stall
+STALL_MIN_S = 1.0  # R-27: this much of the stream (s) lost at once while still on the Wi-Fi
+STALL_SHARED_S = 30.0  # R-27: stalls on two receivers this close are one trouble
+BURST_MIN = 2  # R-28: packets lost in a row (one at a time is R-22's)
 # multicast-only causes (IGMP joins and queries, snooping, M2U, DTIM): a primed unicast run
 # (iptv 4.5) has none of them, so they are not candidates there
 MULTICAST_ONLY = ("R-02", "R-03", "R-06", "R-13", "R-14", "R-15", "R-21")
@@ -109,24 +115,53 @@ def losses(seconds: dict[str, list[dict[str, Any]]], offsets: dict[str, float]) 
         if key not in offsets:
             continue
         device, _, ch = key.rpartition("|")
+        rows = sorted((x for x in lines if x.get("type") == "s"), key=lambda x: x["e"])
+        by_e = {int(x["e"]): x for x in rows}
+        rates = sorted(int(x["rx"]) for x in rows if isinstance(x.get("rx"), int))
+        short = 0.9 * rates[len(rates) // 2] if rates else 0.0
         run: list[dict[str, Any]] = []
-        for line in sorted((x for x in lines if x.get("type") == "s"), key=lambda x: x["e"]):
+        for line in rows:
             if int(line.get("lost") or 0) <= 0:
                 continue
             if run and int(line["e"]) - int(run[-1]["e"]) > 1:
-                out.append(_loss(device, ch, run, offsets[key]))
+                out.append(_loss(device, ch, run, offsets[key], by_e, short))
                 run = []
             run.append(line)
         if run:
-            out.append(_loss(device, ch, run, offsets[key]))
+            out.append(_loss(device, ch, run, offsets[key], by_e, short))
     return sorted(out, key=lambda x: x.start_s)
 
 
-def _loss(device: str, ch: str, run: list[dict[str, Any]], offset: float) -> Loss:
+def _outage_start(by_e: dict[int, dict[str, Any]], e: int, short: float) -> int:
+    """Where an outage began whose loss is counted at ``e``: a gap's loss is counted
+    when packets come back (after the 1 s reorder window), so after 14 s of nothing it
+    stood at the gap's end and two tablets that went silent in the same second were not
+    "together" (R20261205-041321: R-05 missed). Back over the seconds with no or few
+    packets, when at least one had none; else ``e``."""
+
+    def rx(k: int) -> int | None:
+        v = (by_e.get(k) or {}).get("rx")
+        return v if isinstance(v, int) else None
+
+    k = e
+    if rx(e - 2) == 0:  # the second packets came back in may be full already
+        k = e - 1
+    start, silent = k, False
+    while (v := rx(start - 1)) is not None and v < short:
+        start -= 1
+        silent = silent or v == 0
+    return start if silent else e
+
+
+def _loss(
+    device: str, ch: str, run: list[dict[str, Any]], offset: float,
+    by_e: dict[int, dict[str, Any]], short: float,
+) -> Loss:  # fmt: skip
+    first = int(run[0]["e"])
     return Loss(
         device,
         int(ch or 0),
-        float(run[0]["e"]) + offset,
+        float(min(first, _outage_start(by_e, first, short))) + offset,
         float(run[-1]["e"]) + offset,
         sum(int(x.get("lost") or 0) for x in run),
     )
@@ -322,12 +357,14 @@ def _single_air_losses(
     jumps = [_delay_variation(s.get("jitter") or {}) or 0.0 for _, s in hits]
     rssi = _rssi_min([s for _, s in hits])
     sig = f", signal {rssi} dBm" if rssi is not None else ""
+    lo, hi = f"{min(jumps):.0f}", f"{max(jumps):.0f}"
+    span = lo if lo == hi else f"{lo}~{hi}"  # 2026-12-05: "21~21 ms" in R20261205-144516
     out.add(
         "R-22",
         "Router Wi-Fi",
         "medium",
         f"{n} packet(s) lost one at a time in {len(hits)} box(es), each with a delay jump "
-        f"of {min(jumps):.0f}~{max(jumps):.0f} ms; the receiver dropped none and its Wi-Fi did "
+        f"of {span} ms; the receiver dropped none and its Wi-Fi did "
         f"not change{sig}. The frames were lost over the air or in the router's Wi-Fi queue "
         "after its retries. Next: compare a wired receiver at the same time, try another "
         "channel or band, and check the router's Wi-Fi retry and queue counters.",
@@ -336,7 +373,8 @@ def _single_air_losses(
     )
 
 
-def _from_events(out: Out, events: list[dict[str, Any]]) -> None:
+def _from_events(out: Out, events: list[dict[str, Any]], got: set[str] | None = None) -> None:
+    """``got``: receivers whose cells counted packets (R-01 is "no receiver" only if none)."""
     for rule, codes, text in (
         (
             "R-01",
@@ -363,6 +401,22 @@ def _from_events(out: Out, events: list[dict[str, Any]]) -> None:
         ),
     ):
         hits = _at(events, *codes)
+        if rule == "R-01":
+            # 2026-12-10 (R20261210-205154): tablet-1 was on no Wi-Fi at all and R-01 said
+            # multicast does not reach Wi-Fi receivers; a receiver off the network is not
+            # the router's (its TAB-005 says so)
+            off = {str(e.get("device", "")) for e in events if e.get("code") == "ZL-TAB-005"
+                   and "not connected to any Wi-Fi" in str(e.get("text", ""))}  # fmt: skip
+            hits = [(d, t) for d, t in hits if d not in off]
+        others = sorted((got or set()) - {d for d, _ in hits})
+        if rule == "R-01" and hits and others:
+            # 2026-12-04 (R20261204-193702): the wired PC got the stream, the Wi-Fi tablets
+            # nothing, and it said "No receiver got the test stream"
+            names = ", ".join(sorted({d for d, _ in hits}))
+            text = (f"{names} got no stream while {', '.join(others)} did: multicast reaches "
+                    "some receivers and not these (often Wi-Fi ones: no IGMP proxy or M2U "
+                    "towards Wi-Fi). Next: compare their links; S-18 Auto starts again "
+                    "primed when only tablets miss it.")  # fmt: skip
         if hits:
             conf = "high"
             out.add(
@@ -378,7 +432,7 @@ def _from_events(out: Out, events: list[dict[str, Any]]) -> None:
 def _from_seconds(out: Out, data: dict[str, Any]) -> None:
     seconds, offsets = data.get("seconds"), data.get("offsets") or {}
     rules = ("R-02", "R-05", "R-05a", "R-06", "R-08", "R-10", "R-17", "R-19", "R-20", "R-21",
-             "R-24", "R-26")  # fmt: skip
+             "R-24", "R-26", "R-27", "R-28")  # fmt: skip
     if seconds is None:
         for rule in rules:
             out.lack(rule, NOT_FETCHED)
@@ -451,11 +505,13 @@ def _from_seconds(out: Out, data: dict[str, Any]) -> None:
                 near[0].start_s,
             )
     _alone(out, lost, seconds, offsets)
+    _stall_alone(out, data, lost, seconds, offsets)
     _igmp_wait(out, lost, events)
     _held_and_released(out, seconds, offsets, events)
     _power_save_hold(out, data, seconds, offsets)
+    _bursts_alone(out, data, seconds, offsets)  # after R-26: its held seconds are its own
     _other_traffic(out, seconds, offsets)
-    clean = _playback(out, seconds, offsets)
+    clean = _playback(out, seconds, offsets, _stop_at(events))
     _periodic(out, lost, clean)
     for rule, codes, window, text in (
         (
@@ -473,7 +529,9 @@ def _from_seconds(out: Out, data: dict[str, Any]) -> None:
             "width or access point change. Next: fix the router's Wi-Fi channel and compare.",
         ),
     ):
-        marks = _at(events, *codes)
+        # 2026-12-04 (R20261204-181557): the T460's home Wi-Fi card, not in the test, went
+        # down and up ~40 times; noted as info, it still made R-19 "high" for Wi-Fi losses
+        marks = _at([e for e in events if e.get("level") != "info"], *codes)
         if rule == "R-19":  # a Wi-Fi drop is R-20/R-21's, not a cable's
             marks = [m for m in marks if m not in {(d, t) for d, t, _ in _wifi_back(events)}]
         # 2026-11-26 review: a receiver's own link explains only its own loss; another
@@ -559,6 +617,211 @@ def _alone(out: Out, lost: list[Loss], seconds: dict[str, list[dict[str, Any]]],
     )
 
 
+def _rate(lines: list[dict[str, Any]]) -> float:
+    """The receiver's usual packets per second (the median second)."""
+    rates = sorted(
+        int(x["rx"]) for x in lines if x.get("type") == "s" and isinstance(x.get("rx"), int)
+    )
+    return float(rates[len(rates) // 2]) if rates else 0.0
+
+
+def _stall_alone(
+    out: Out,
+    data: dict[str, Any],
+    lost: list[Loss],
+    seconds: dict[str, list[dict[str, Any]]],
+    offsets: dict[str, float],
+) -> None:
+    """R-27 (2026-12-05, R20261205-102044: tablet-1 got nothing for 8 s and lost 28,825,
+    a red cell with no candidate at all: the other receivers were on other channels, so
+    R-24 had no peer, and R-26 rightly leaves stalls out). A wireless receiver lost
+    ``STALL_MIN_S`` or more of its stream at once while its Wi-Fi stayed connected (the
+    seconds still carry its signal, no scan), and every other receiver got every packet
+    then. Measured by the packets lost, not by seconds with none: R20261205-113841
+    tablet-2 lost 1.6 s of its stream inside two thin seconds (425 and 1,042 packets) and
+    R-26 called it a 75 ms beacon hold. Whether the router stopped sending to it or its
+    Wi-Fi stopped taking them, the packets cannot tell: the tablet's evidence log has its
+    radio's own counts."""
+    wifi = _wireless(dict(data.get("summaries") or {}))
+    by_key = {
+        k: sorted(((int(x["e"]) + offsets[k], x) for x in v if x.get("type") == "s"),
+                  key=lambda tx: tx[0])
+        for k, v in seconds.items() if k in offsets
+    }  # fmt: skip
+    # (loss, stream lost s, start run_s, seconds with none, lowest signal)
+    stalls: list[tuple[Loss, float, float, int, int | None]] = []
+    for x in lost:
+        key = f"{x.device}|{x.ch}"
+        rate = _rate(seconds.get(key, []))
+        if not wifi.get(x.device) or rate <= 0 or x.lost / rate < STALL_MIN_S:
+            continue
+        gap = x.lost / rate
+        start = min(x.start_s, x.end_s - math.ceil(gap))
+        mine = _overlapping(by_key.get(key, []), start, x.end_s)
+        if any(int(r.get("wsc") or 0) for r in mine):
+            continue
+        thin = [r for r in mine if int(r.get("rx") or 0) < 0.5 * rate]
+        signal = [int(r["rssi"]) for r in thin if isinstance(r.get("rssi"), int)]
+        if not thin or len(signal) < len(thin):
+            continue  # it left the Wi-Fi (or the app was not reporting): not this
+        none = sum(1 for r in thin if r.get("rx") == 0)
+        stalls.append((x, gap, start, none, min(signal)))
+
+    def near(a: tuple[Loss, float, float, int, int | None],
+             b: tuple[Loss, float, float, int, int | None]) -> bool:  # fmt: skip
+        """Two stalls on different receivers that overlap or follow within STALL_SHARED_S."""
+        return (a[0].device != b[0].device and b[2] - a[0].end_s <= STALL_SHARED_S
+                and a[2] - b[0].end_s <= STALL_SHARED_S)  # fmt: skip
+
+    # 2026-12-05 review: two tablets whose stalls overlapped but began more than 1 s apart
+    # were neither "together" (R-05) nor alone: no candidate. Another receiver stalling
+    # near it does not take a stall away; any other loss then does (a shared-path loss)
+    hits: list[tuple[Loss, float, float, int, int | None, list[str]]] = []
+    for s in stalls:
+        x, gap, start, none, rssi = s
+        peers, all_fine = [], True
+        for other, at in by_key.items():
+            dev = other.rpartition("|")[0]
+            if dev == x.device:
+                continue
+            window = _overlapping(at, start, x.end_s)
+            whole = len(window) >= round(x.end_s - start) + 1
+            if whole and all(int(r.get("lost") or 0) == 0 and int(r.get("rx") or 0) > 0
+                             for r in window):  # fmt: skip
+                peers.append(dev)
+            elif not any(o[0].device == dev and near(s, o) for o in stalls):
+                all_fine = False
+        if all_fine:
+            hits.append((x, gap, start, none, rssi, sorted(set(peers))))
+    if not hits:
+        return
+    x, gap, start, none, rssi, peers = hits[0]
+    more = f" ({len(hits)} such stalls in the run)" if len(hits) > 1 else ""
+    empty = f", {none} s with no packet at all" if none else ""
+    got = f"; {', '.join(peers)} got every packet then" if peers else ""
+    # 2026-12-05 (R20261205-125746: tablet-1 stalled 1898-1910 s, tablet-2 1913-1920 s):
+    # stalls on different receivers this close are one trouble, not each tablet's own
+    ordered = sorted(hits, key=lambda h: h[2])
+    pairs = [(a, b) for i, a in enumerate(ordered) for b in ordered[i + 1 :]
+             if near(a[:5], b[:5])]  # fmt: skip
+    shared = ""
+    if pairs:
+        a, b = pairs[0]
+        how = ("at the same time" if b[2] < a[0].end_s
+               else f"one after the other, {b[2] - a[0].end_s:.0f} s apart")  # fmt: skip
+        shared = (f" {a[0].device} and {b[0].device} stalled {how} ({a[2]:.0f} s and "
+                  f"{b[2]:.0f} s): a cause they share, the router's Wi-Fi, is likelier than "
+                  "each receiver's own.")  # fmt: skip
+    out.add(
+        "R-27",
+        "Wi-Fi stall",
+        "medium",
+        f"{x.device} lost {gap:.1f} s of its stream at once at {start:.0f} s ({x.lost:,} "
+        f"packets{empty}) while it stayed on the Wi-Fi (signal {rssi} dBm, no scan){got}"
+        f"{more}. The router stopped sending to it, "
+        "or its Wi-Fi stopped taking them: the packets cannot tell. Next: the tablet's "
+        f"evidence log (.txt) has its radio's own counts (on-time, tx, rx) for those seconds."
+        f"{shared}",
+        sorted({h[0].device for h in hits}),
+        start,
+    )
+
+
+def _hold_times(rows: list[tuple[float, dict[str, Any]]]) -> list[float]:
+    """Run times of the seconds whose delay rose a beacon-long hold over their 10 s floor
+    (R-26's ``HOLD_MS`` .. ``HOLD_MAX_MS``)."""
+    timed = [(t, r) for t, r in rows if isinstance(r.get("dlo"), int | float)
+             and isinstance(r.get("dhi"), int | float)]  # fmt: skip
+    out = []
+    for i, (t, r) in enumerate(timed):
+        floor = min(float(y["dlo"]) for _, y in timed[max(0, i - 10) : i + 1])
+        if HOLD_MS <= float(r["dhi"]) - floor <= HOLD_MAX_MS:
+            out.append(t)
+    return out
+
+
+def _bursts_alone(
+    out: Out,
+    data: dict[str, Any],
+    seconds: dict[str, list[dict[str, Any]]],
+    offsets: dict[str, float],
+) -> None:
+    """R-28 (2026-12-10, R20261205-231659: t460-rx lost 972 packets in 9 seconds, in runs
+    of 14 to 438 at once, 9 red cells and no candidate at all: R-22 is one packet at a time,
+    R-27 a second of the stream or more, and R-24 wants a receiver on the same channel). A
+    wireless receiver lost short runs of packets (``BURST_MIN`` or more in a row, less than
+    ``STALL_MIN_S`` of its stream) while it stayed on the Wi-Fi (signal, no scan), dropped
+    none itself, and every other receiver got every packet then. Its own Wi-Fi link lost
+    them: the router's Wi-Fi sending to it, or its Wi-Fi card (2026-12-05 the T460 on the
+    same router and channel: its USB card lost one packet at a time, its internal card runs
+    of up to 438); the packets cannot tell which."""
+    wifi = _wireless(dict(data.get("summaries") or {}))
+    by_key = {
+        k: sorted(((int(x["e"]) + offsets[k], x) for x in v if x.get("type") == "s"),
+                  key=lambda tx: tx[0])
+        for k, v in seconds.items() if k in offsets
+    }  # fmt: skip
+    # device -> (run_s, lost, longest run, signal)
+    hits: dict[str, list[tuple[float, int, int, int]]] = {}
+    peers: dict[str, set[str]] = {}
+    held_by = {d for f in out.findings if f["rule"] == "R-26" for d in f["devices"]}
+    for key, rows in by_key.items():
+        device = key.rpartition("|")[0]
+        rate = _rate(seconds.get(key, []))
+        if not wifi.get(device) or rate <= 0:
+            continue
+        holds = _hold_times(rows) if device in held_by else []
+        for t, r in rows:
+            lost, run = int(r.get("lost") or 0), int(r.get("mb") or 0)
+            if run < BURST_MIN or lost / rate >= STALL_MIN_S or int(r.get("rx") or 0) <= 0:
+                continue
+            if (
+                int(r.get("hd") or 0)
+                or int(r.get("wsc") or 0)
+                or not isinstance(r.get("rssi"), int | float)
+            ):
+                continue  # its own drop, its own scan, or off the Wi-Fi: not this
+            if any(0 <= t - h <= HOLD_WITHIN_S for h in holds):
+                continue  # right after a beacon-long hold on a receiver R-26 named: its
+            fine, got = True, set()
+            for other, at in by_key.items():
+                if other.rpartition("|")[0] == device:
+                    continue
+                window = _overlapping(at, t, t)
+                if window and all(int(o.get("lost") or 0) == 0 and int(o.get("rx") or 0) > 0
+                                  for o in window):  # fmt: skip
+                    got.add(other.rpartition("|")[0])
+                elif window:
+                    fine = False  # another receiver lost then too: a shared path
+            if fine and got:
+                hits.setdefault(device, []).append((t, lost, run, int(r["rssi"])))
+                peers.setdefault(device, set()).update(got)
+    if not hits:
+        return
+    device = min(hits, key=lambda d: hits[d][0][0])
+    mine = hits[device]
+    n = sum(lost for _, lost, _, _ in mine)
+    runs = [run for _, _, run, _ in mine]
+    rate = _rate(seconds.get(next(k for k in by_key if k.rpartition("|")[0] == device), []))
+    lo, hi = min(runs), max(runs)
+    span = f"{lo}" if lo == hi else f"{lo}~{hi}"
+    others = f" ({', '.join(sorted(set(hits) - {device}))} too)" if len(hits) > 1 else ""
+    out.add(
+        "R-28",
+        "Wi-Fi link",
+        "medium",
+        f"{device} lost {n:,} packets in {len(mine)} second(s), in runs of {span} at once "
+        f"(at most {hi / rate * 1000:.0f} ms of its stream){others}, while it stayed on the "
+        f"Wi-Fi (signal {min(s for *_, s in mine)} dBm, no scan) and dropped none itself; "
+        f"{', '.join(sorted(peers[device]))} got every packet then. Its own Wi-Fi link lost "
+        "them: the router's Wi-Fi sending to it, or its Wi-Fi card; the packets cannot tell. "
+        "Next: run again with another Wi-Fi card in that receiver, and check the router's "
+        "retry counters for it.",
+        sorted(hits),
+        mine[0][0],
+    )
+
+
 def _overlapping(at: list[tuple[float, dict[str, Any]]], start_s: float,
                  end_s: float) -> list[dict[str, Any]]:  # fmt: skip
     """The 1-second lines (run time of their start, line) that overlap [start_s, end_s + 1)."""
@@ -594,17 +857,36 @@ def _power_save_hold(
             floor = min(float(y["dlo"]) for y in rows[max(0, i - 10) : i + 1])
             if HOLD_MS <= float(x["dhi"]) - floor <= HOLD_MAX_MS:
                 holds[int(x["e"])] = float(x["dhi"]) - floor
+        # 2026-12-04 (R20261204-223004: tablet-2 got nothing for 5 s, then lost 18,578,
+        # named "held 83 ms, power save"): seconds with no packets carry no delay, so a
+        # stall looked like the small hold in the second it ended. A loss that soon after a
+        # second with no packets is the stall's, not a beacon's
+        stalls = {int(x["e"]) for x in lines if x.get("type") == "s"
+                  and isinstance(x.get("e"), int) and x.get("rx") == 0}  # fmt: skip
         # a second the tablet scanned for Wi-Fi is R-25's (its own choice), not this
-        lost = [x for x in rows if int(x.get("lost") or 0) > 0 and not int(x.get("wsc") or 0)]
+        # 2026-12-05 (R20261205-113841: tablet-2 lost 5,187, 1.6 s of its stream, named
+        # "held 75 ms"): a hold of at most HOLD_MAX_MS cannot lose more than that much of
+        # the stream; a bigger loss is a stall (R-27), even without a second of nothing
+        most = _rate(lines) * HOLD_MAX_MS / 1000 or math.inf  # no rate known: no bound
+        lost = [x for x in rows if 0 < int(x.get("lost") or 0) <= most
+                and not int(x.get("wsc") or 0)
+                and not any(x["e"] - STALL_BEFORE_S <= e < x["e"] for e in stalls)]  # fmt: skip
         held = [(x, h) for x in lost
                 for h in [max((v for e, v in holds.items() if 0 <= x["e"] - e <= HOLD_WITHIN_S),
                               default=None)] if h is not None]  # fmt: skip
-        if len(held) >= 2 and 2 * len(held) >= len(lost):
+        # 2026-12-03 (R20261203-203518: tablet-1's only loss second came right after a lone
+        # 230 ms hold; its other holds were one run of seconds at e76-81): one hold is
+        # enough when holds are rare. Holds in a row are one episode
+        episodes = sum(1 for e in holds if e - 1 not in holds and e - 2 not in holds)
+        one = len(held) == 1 == len(lost) and episodes - 1 <= HOLD_RARE_N
+        if (len(held) >= 2 and 2 * len(held) >= len(lost)) or one:
             at = float(held[0][0]["e"]) + offsets.get(key, 0.0)
             hits.append((device, at, len(held), len(lost), [h for _, h in held]))
     if not hits:
         return
     heights = [h for *_, hs in hits for h in hs]
+    lo, hi = round(min(heights)), round(max(heights))
+    span = f"{lo}" if lo == hi else f"{lo}~{hi}"
     who = ", ".join(f"{d} {n} of {m}" for d, _, n, m, _ in hits)
     unicast = data.get("multicast_path") == "primed"
     why = ("the receiver's own Wi-Fi power save (the router keeps its frames until it wakes)"
@@ -616,9 +898,9 @@ def _power_save_hold(
     out.add(
         "R-26",
         "Wi-Fi power save",
-        "medium",
-        f"Loss seconds right after the Wi-Fi held the stream for {min(heights):.0f}~"
-        f"{max(heights):.0f} ms, about one beacon interval ({BEACON_MS:g} ms) ({who}): power "
+        "medium" if any(n >= 2 for _, _, n, _, _ in hits) else "low",
+        f"Loss seconds right after the Wi-Fi held the stream for {span} ms, about one "
+        f"beacon interval ({BEACON_MS:g} ms) ({who}): power "
         f"save, {why}. Next: check {check}.",
         sorted({d for d, *_ in hits}),
         min(t for _, t, *_ in hits),
@@ -741,7 +1023,10 @@ def _held_and_released(
         usual = sorted(int(x["np"]) for x in rows)[len(rows) // 2]
         if usual <= 0:
             continue
-        quiet = [int(x["e"]) for x in rows if int(x["np"]) < usual * HELD_QUIET]
+        # 2026-12-04 (R20261204-181557): the card's counter read 1~34/s for 12 s while the
+        # socket got all ~3,300/s -- a counter that stalled, not a card that held
+        quiet = [int(x["e"]) for x in rows if int(x["np"]) < usual * HELD_QUIET
+                 and (x.get("rx") is None or int(x["rx"]) < usual * 0.5)]  # fmt: skip
         burst = [x for x in rows if int(x["np"]) > usual * HELD_BURST and int(x.get("hd") or 0)
                  and any(0 < int(x["e"]) - q <= HELD_WITHIN_S for q in quiet)]  # fmt: skip
         if not burst:
@@ -831,11 +1116,24 @@ def _together(lost: list[Loss], within: float) -> tuple[set[str], float] | None:
     return None
 
 
+def _stop_at(events: list[dict[str, Any]]) -> float | None:
+    """Run time the run began to stop (``run: RUNNING -> STOPPING``), None if it did not."""
+    return min((float(e["run_s"]) for e in events
+                if "RUNNING -> STOPPING" in str(e.get("text") or "")
+                and isinstance(e.get("run_s"), int | float)), default=None)  # fmt: skip
+
+
 def _playback(
-    out: Out, seconds: dict[str, list[dict[str, Any]]], offsets: dict[str, float]
+    out: Out,
+    seconds: dict[str, list[dict[str, Any]]],
+    offsets: dict[str, float],
+    stop_at: float | None = None,
 ) -> list[tuple[str, float]]:
     """R-08: a playback problem while the packets around it (±2 s) were clean. Returns
-    those seconds (device, run time) for R-10."""
+    those seconds (device, run time) for R-10. A second that reaches into the stop is
+    the boundary's (CLAUDE.md: the stop's normal effects are no error; receivers stop
+    first, so a player ending gave R20261205-125746 tablet-2 an "audio_gap" 0.7 s after
+    STOPPING with clean packets, R-08 high)."""
     seen_pb = False
     hits: list[tuple[str, float]] = []
     for key, lines in seconds.items():
@@ -847,8 +1145,27 @@ def _playback(
             seen_pb = True
             if pb == "ok":
                 continue
+            if stop_at is not None and e + offsets.get(key, 0.0) + 1 > stop_at:
+                continue
+            # trouble that began within 5 s after (or 2 s before) a second with no packets is
+            # that outage's tail: after 25 s of nothing the player stayed frozen and restarted
+            # 4 s after the packets came back (R20261204-230451 tablet-2; a freeze 3 s after a
+            # 14 s outage, R20261205-041321, as R-26 STALL_BEFORE_S). Only no-packet seconds
+            # there: a CC error 2 s before the Desktop was killed hid a 7-minute player
+            # outage (R20261204-232451)
+            first = e
+            while (by_e.get(first - 1) or {}).get("pb") not in (None, "ok"):
+                first -= 1
+            if any(
+                (by_e.get(d) or {}).get("rx") == 0 for d in range(first - STALL_BEFORE_S, first + 3)
+            ):
+                continue
             around = [by_e.get(e + d) or {} for d in range(-2, 3)]
-            if all(not int(y.get("lost") or 0) and not int(y.get("cc") or 0) for y in around):
+            # 2026-12-04 (R20261204-230451: both tablets got nothing for 10-25 s; their
+            # frozen seconds were "packets clean", R-08 high): a second with no packets
+            # counts no loss yet (the gap is counted when it ends), so it is not clean
+            if all(not int(y.get("lost") or 0) and not int(y.get("cc") or 0)
+                   and y.get("rx") != 0 for y in around):  # fmt: skip
                 hits.append((key.rpartition("|")[0], e + offsets.get(key, 0.0)))
     if not seen_pb:
         out.lack("R-08", "playback was off or not reported")
@@ -886,8 +1203,13 @@ def _periodic(out: Out, lost: list[Loss], clean_playback: list[tuple[str, float]
     ]  # fmt: skip
     for x in lost:
         kinds[0][2].setdefault(x.device, []).append(x.start_s)
-    for dev, t in clean_playback:
-        kinds[1][2].setdefault(dev, []).append(t)
+    # 2026-12-05 (R20261205-102044: Agent Desktop killed, the player gone 7 s in a row was
+    # "every 1 s (7 times)"): seconds in a row are one episode, counted at its first
+    last: dict[str, float] = {}
+    for dev, t in sorted(clean_playback, key=lambda dt: dt[1]):
+        if dev not in last or t - last[dev] > 1.5:
+            kinds[1][2].setdefault(dev, []).append(t)
+        last[dev] = t
     for what, where, by_dev in kinds:
         for dev, times in by_dev.items():
             mean = _steady(times)
@@ -906,7 +1228,10 @@ def analyze(data: dict[str, Any]) -> dict[str, Any]:
     """``run_entry.analysis`` (12 2): findings strongest first, earliest first."""
     out = Out([], [])
     _from_summaries(out, dict(data.get("summaries") or {}))
-    _from_events(out, list(data.get("events") or []))
+    got = {d for d, cells in (data.get("summaries") or {}).items()
+           if any(int((c.get("loss") or {}).get("received") or c.get("received") or 0)
+                  for c in cells)}  # fmt: skip
+    _from_events(out, list(data.get("events") or []), got)
     _from_seconds(out, data)
     held = {d for f in out.findings if f["rule"] == "R-23" for d in f["devices"]}
     if held:  # R-23 names the cause of the PC's own drops: not the PC (2026-10-16)
@@ -919,6 +1244,18 @@ def analyze(data: dict[str, Any]) -> dict[str, Any]:
         out.missing = [m for m in out.missing if m["rule"] not in MULTICAST_ONLY]
         for rule in MULTICAST_ONLY:
             out.lack(rule, PRIMED)
+        # 2026-12-03 (R20261203-203518: "the router may send both the multicast and its M2U
+        # copy" on a primed run, where neither exists): on a unicast flow a duplicate is a
+        # frame sent again whose acknowledgement was lost (802.11), or a copy on the way
+        for f in out.findings:
+            if f["rule"] == "R-16":
+                n = f["text"].split(" ", 1)[0]
+                f["confidence"] = "low"
+                f["text"] = (f"{n} duplicate packets arrived on a unicast flow (primed: no "
+                             "multicast or M2U on this path): Wi-Fi frames sent again after "
+                             "a lost acknowledgement, or a copy on the way. Harmless by "
+                             "itself. Next: if they come with loss, look at that receiver's "
+                             "Wi-Fi signal and retries.")  # fmt: skip
     out.findings.sort(
         key=lambda f: (
             RANK[f["confidence"]],

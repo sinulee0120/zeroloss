@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.blocks import rtp_header
+from core.blocks.in_order import InOrder
 from core.blocks.jitter_calc import JitterCalc
 from core.blocks.rate_meter import RateMeter
 from core.blocks.seq_tracker import SeqTracker
@@ -137,6 +138,8 @@ class StreamAnalyzer:
         self.jitter = JitterCalc()
         self.rate = RateMeter()
         self.ts = TsAnalyzer()
+        self._order: InOrder[tuple[bytes, int]] = InOrder(reorder_window_ms)
+        self._fed_ns: int | None = None  # arrival of the last datagram TS was fed
         self.gate = make_gate(warmup_max_s, playback)
         self.playback = playback
         self.startup = Startup(join_ns)
@@ -177,20 +180,29 @@ class StreamAnalyzer:
             return
         if self.startup.first_packet_ns is None:
             self.startup.first_packet_ns = arrival_ns
-        s = self.seq.stats
-        thrown = s.duplicates + s.late_discarded
+        restarts = self.seq.stats.segment_restarts
         self.seq.on_packet(h.seq, h.timestamp, h.ssrc, arrival_ns)
         self.jitter.on_packet(h.timestamp, h.ssrc, arrival_ns, discontinuity=h.marker)
         self._transit(h.ssrc, h.timestamp, arrival_ns, h.marker)
-        last = self._last_arrival_ns
-        if last is not None and arrival_ns - last > STOPPED_NS:
-            self.ts.resync(arrival_ns)  # the stream was gone: that is not a P1 table error
+        if self.seq.stats.segment_restarts != restarts:
+            self._feed_ts(self._order.flush())  # the old source's last ones, then the new
         # 2026-11-27 (R20261122-223747 tablet-2 cell 2: one duplicate, no loss, one CC
         # error): a datagram the RTP layer throws away (a copy, or one after its gap was
-        # given up) is not fed to TS again -- its 7 TS packets went back in CC
-        if s.duplicates + s.late_discarded == thrown:
-            self.ts.feed(data[h.payload_offset : h.payload_end], arrival_ns)
+        # given up) is not fed to TS again -- its 7 TS packets went back in CC.
+        # 2026-12-05 (20 GAP-233): TS gets them in RTP order, after the reorder window
+        ext = self.seq.last_ext
+        if ext is not None:
+            payload = data[h.payload_offset : h.payload_end]
+            self._feed_ts(self._order.push(ext, (payload, arrival_ns), arrival_ns))
         self._last_arrival_ns = arrival_ns
+
+    def _feed_ts(self, items: list[tuple[bytes, int]]) -> None:
+        for payload, arrival_ns in items:
+            last = self._fed_ns
+            if last is not None and arrival_ns - last > STOPPED_NS:
+                self.ts.resync(arrival_ns)  # the stream was gone: that is not a P1 table error
+            self.ts.feed(payload, arrival_ns)
+            self._fed_ns = arrival_ns
 
     def second(
         self,
@@ -204,14 +216,15 @@ class StreamAnalyzer:
         ``elapsed`` puts the record on the session's clock (after a channel change the
         seconds of warm-up and of the switch are skipped, ``e`` goes on in real time)."""
         self.seq.advance(now_ns)
+        self._feed_ts(self._order.release(now_ns))  # the gaps given up just now
         # TR 101 290 section times by arrival (2026-10-16): a tick that ran late while
         # this PC wrote a 72 MB pcap found the last PAT "0.7 s ago" though every one
         # had come on time (max 84 ms apart in the pcap). A gap in the stream is found
         # by the next packet's arrival time; the tick's clock only for a stream that
         # has really stopped.
         last = self._last_arrival_ns
-        if last is not None and now_ns - last <= STOPPED_NS:
-            self.ts.check_timeouts(last)
+        if last is not None and now_ns - last <= STOPPED_NS and self._fed_ns is not None:
+            self.ts.check_timeouts(self._fed_ns)  # what TS has seen: the rest is held
         # nothing for STOPPED_NS: the stream is gone -- rx 0 says it; no P1 per second
         _, bps = self.rate.take_second()
         dlo, dhi = self._second_lo, self._second_hi
@@ -353,4 +366,5 @@ class StreamAnalyzer:
         """End of measurement (stop order step 1): every open gap becomes loss and the
         last partial second is closed."""
         self.seq.close()
+        self._feed_ts(self._order.flush())
         return self.second(now_ns)

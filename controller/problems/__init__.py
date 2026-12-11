@@ -35,6 +35,7 @@ CHATTER_S = 10.0
 FLOOD_N, FLOOD_S = 10, 600.0
 STALE_S = 24 * 3600.0
 KEEP_RESOLVED = 500
+AFTER_THE_END = ("ZL-CTL-008", "ZL-CTL-003")  # said about a test once it is over
 
 
 @dataclass
@@ -71,6 +72,11 @@ class ProblemBoard:
         self._new: deque[float] = deque()  # times new alarms were raised (flood)
         self._runs: dict[str, dict[str, dict[str, Any]]] = {}  # run -> key -> report row
         self._run_raises: dict[str, list[float]] = {}  # run -> times of new alarms
+        # 2026-12-03 user ("이전꺼는 왜 남아있는거야? 그것도 문제네"): the CTL-008 of the
+        # nodes and the CTL-003 of a recovery came after their test had ended, so they
+        # stayed open over the next ones. A test that ended takes no open problems: they
+        # are kept for its report and shown resolved
+        self._ended: deque[str] = deque(maxlen=50)
 
     def __call__(self, e: Event) -> None:
         """Event bus subscriber. Never raises (SYS-008 would loop)."""
@@ -87,6 +93,21 @@ class ProblemBoard:
         with self._lock:
             for key in [k for k, r in self._rows.items() if r.active]:
                 self._clear(key)
+
+    def end_run(self, run_id: str | None) -> None:
+        """This test is over (ended, or recovered after a crash): its safe stops and its
+        recovery note are resolved, now and when they come late (AFTER_THE_END)."""
+        if not run_id:
+            return
+        with self._lock:
+            if run_id not in self._ended:
+                self._ended.append(run_id)
+            for key in [
+                k
+                for k, r in self._rows.items()
+                if r.active and r.run_id == run_id and r.code in AFTER_THE_END
+            ]:
+                self._clear(key)  # fmt: skip
 
     def new_in(self, seconds: float) -> int:
         with self._lock:
@@ -146,6 +167,11 @@ class ProblemBoard:
         if rid:
             r.run_id = rid
             self._note_run(rid, r, e, now, new_alarm)
+            # the end of a test that is over (a node's safe stop, the recovery report): its
+            # report has it. Only these: between tests the Controller's own events carry the
+            # last run's id too, and a warning then (disk, a PC away) must stay open
+            if rid in self._ended and e.code in AFTER_THE_END:
+                self._clear(key)
         self._trim()
 
     def _note_run(self, rid: str, r: Problem, e: Event, now: float, new_alarm: bool) -> None:

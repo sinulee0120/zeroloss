@@ -162,6 +162,8 @@ class RunController:
         self.nic_of: Callable[[str], str | None] = nic_of
         self.local_ips: Callable[[], dict[str, str]] = _local_ips
         self._route_told = False
+        self._wan_route_failed = False  # NET-023 raised and not cleared yet
+        self._primed_retried = False
         self._clock_told: set[str] = set()  # DSC-009 time sync button, once a PC
         self._problems_report = problems_report  # F21 report table (02 10)
         self._on_finished = on_finished or (lambda: None)  # test over: problems resolved (F21)
@@ -179,7 +181,7 @@ class RunController:
         # 16 S-66..S-69: the Router Logger, and problems waiting to be judged the router's
         self.router_logger = RouterLogger(lambda code, level, text, device: self._event(
             code, level, text, device))  # type: ignore[arg-type]  # fmt: skip
-        self._logger_wait: list[tuple[float, float, str, list[str]]] = []
+        self._logger_wait: list[tuple[float, float, str, list[str], bool]] = []
         self._stop_wanted = threading.Event()  # a Stop waits for the lock (2026-10-09)
         self._runs: dict[tuple[str, str], tuple[int, float]] = {}  # kind -> seconds in a row
         self._net022: set[str] = set()  # devices with an open NET-022 (cleared once known)
@@ -253,6 +255,7 @@ class RunController:
                 self._run_events, self._events_written, self._offsets = [], 0, {}
                 self._run_t0 = time.monotonic()
             self._run_dir = None  # a rollback must not touch the last run's files
+            self._primed_retried = False  # S-18 Auto's one restart primed (2026-12-04)
             cl = self.checklist = Checklist("start", len(STEPS))
             try:
                 self._checks(cl, plan, run_id or new_run_id())
@@ -289,7 +292,10 @@ class RunController:
                     for step in stages[-1]:
                         self._send(step)
                         self._step_done(step)
-                    self._wait_measuring()
+                    try:
+                        self._wait_measuring()
+                    except _RetryPrimed as again:
+                        self._start_primed(again)
                     s.detail = "measuring"
             except ZlError as e:
                 self._rollback(e)
@@ -689,6 +695,7 @@ class RunController:
         )  # fmt: skip
         self._rules, self._plan, self._raw_plan = rules, plan, raw
         self.run_id, self._run_dir, self._watch = run_id, run_dir, {}
+        self._summaries = summaries  # this run's, for F24 (the next Start sets its own)
         result = judge_run(
             rules, plan, summaries, planned_s=plan.duration_s, measured_s=measured, completed=False
         )
@@ -708,6 +715,13 @@ class RunController:
         if missing:
             why = f"data not collected from: {', '.join(missing)}"
             result["verdict_details"] = [*result.get("verdict_details", []), why]
+        # 2026-12-03 (R20261203-201954, the Controller killed mid-test): the recovery report
+        # had no F24/F25 lines, though the PC that lost a packet had been busy (SYS-003)
+        result["changes_since_previous"] = self._changes(result)
+        tablets = {str(r.get("device")) for r in (raw.get("devices") or {}).get("receivers") or []
+                   if r.get("serial")}  # fmt: skip
+        problems = {**result, "problems": result.get("problems") or _problems_of(events)}
+        result["measurement_trust"] = measurement_trust(problems, summaries, tablets)
         write_report(run_dir, result, raw)
         _atomic_json(
             run_dir / "run-state.json",
@@ -1292,9 +1306,13 @@ class RunController:
             if "now through" in got:
                 self._event("ZL-INFO", "info", got)
         done = self.wan_route()
-        if "now through" in done:
-            self._event("ZL-INFO", "info", done)
-        elif "could not" in done:  # a button instead of a command (2026-10-22 user:
+        failed = "could not" in done
+        if "now through" in done or (not failed and self._wan_route_failed):
+            # 2026-12-04: raised while this PC's cable was out (idle checks), NET-023 stayed
+            # open after the cable came back and the route worked again
+            self._event("ZL-INFO", "info", done, clears=["ZL-NET-023"])
+        self._wan_route_failed = failed
+        if failed:  # a button instead of a command (2026-10-22 user:
             # "사용자가 매뉴얼로 돌리기 힘들어 버튼으로 하는게 좋아")
             add = {"id": "add", "label": "Add the route (Windows asks once)"}
             self._event("ZL-NET-023", "warn", done, choose="wan_route", choices=[add])
@@ -1829,6 +1847,10 @@ class RunController:
         ready, missing = self._warmup_split(receivers)
         if ready and not missing:
             return  # 2026-11-21 review: the last one finished right at the deadline
+        # before the Router Logger: a restart primed is not a router problem to record
+        later = self._primed_instead(ready, missing)
+        if later is not None:
+            raise _RetryPrimed(later, missing, ready)
         # 16 S-66: no stable video in warm-up is a problem too (2026-11-05: the tablets got
         # nothing from a router without M2U; the test stops before any second is kept).
         # The router's only when no sender or receiving-PC window covers the warm-up
@@ -1859,6 +1881,41 @@ class RunController:
             "receiver's reason), then press Start again.",
             detail=reasons,
         )
+
+    def _primed_instead(self, ready: list[str], missing: list[str]) -> Any:
+        """S-18 Auto (2026-12-04 user, "Retry primed"): the short multicast test goes to PC
+        receivers only. A wired PC got it, so the run went multicast, and the Wi-Fi tablets
+        -- which this router passes no multicast to -- got nothing all run. When only
+        tablets have no video while a PC does, behind a NAT, the plan to start again with
+        (primed); None otherwise, and never twice."""
+        fallback = getattr(self._rules, "probe_fallback", None)
+        tablets = getattr(self._plan, "tablets", None) or {}
+        if not ready or not missing or any(m not in tablets for m in missing):
+            return None
+        if fallback is None or not getattr(self, "_nat", False):
+            return None
+        if getattr(self, "_primed_retried", False) or getattr(self, "_on_broadcast", False):
+            return None  # once; and never under an always-on broadcast (F18: its sending
+            # is not this test's to stop and start again)
+        why = (f"multicast reached {', '.join(ready)} but not the Wi-Fi tablets "
+               f"{', '.join(missing)}")  # fmt: skip
+        return fallback(self._plan, why=why)
+
+    def _start_primed(self, again: _RetryPrimed) -> None:
+        """Stop what was started, then start every stage again with the primed plan."""
+        self._primed_retried = True
+        self._event("ZL-INFO", "info", f"{', '.join(again.missing)} got no video by multicast "
+                    f"while {', '.join(again.ready)} did: the router passes no multicast to "
+                    "them; starting again primed (S-18 Auto)")  # fmt: skip
+        self._stop_devices(keep_send=False)
+        self._plan = again.plan
+        for w in self._wireless.values():  # unicast: M2U means nothing here (K-14)
+            w["m2u"] = {"state": "n/a", "why": "primed unicast"}
+        for stage in self._rules.start_steps(self._plan):
+            for step in stage:
+                self._send(step)
+                self._step_done(step)
+        self._wait_measuring()
 
     def _warmup_split(self, receivers: set[str]) -> tuple[list[str], list[str]]:
         """Receivers that finished warm-up and those that did not, across the PCs."""
@@ -2164,7 +2221,9 @@ class RunController:
             if e.get("code") == "ZL-NET-015" and getattr(self._rules, "changes_links", False):
                 # the test sets the cards' speeds: a card goes down and up with each one
                 level, text = "info", f"{text} (the test changes link speeds, only noted)"
-            elif e.get("code") == "ZL-NET-015" and not self._on_test_nic(w.device.name, e):
+            elif e.get("code") in NOTED_OFF_TEST and not self._on_test_nic(w.device.name, e):
+                # 2026-12-03: a card not in the test changing channel (the T460's home
+                # Wi-Fi) is noted, as its link going down is
                 level, text = "info", f"{text} (not a test network card, only noted)"
             data = {**(e.get("data") or {}), "from_node": True, "run_id": self.run_id or ""}
             ev = Event(str(e.get("code", "ZL-INFO")), level, text, device=who, data=data)
@@ -2278,21 +2337,35 @@ class RunController:
                     del kept[e]
 
     def _note_logger(self, device: str, rec: dict[str, Any], now: float) -> None:
-        """16 S-66..S-69: a second with a problem waits ``LOGGER_JUDGE_S`` (a sender's own
-        trouble may be said a moment after its loss), then starts the Router Logger only
-        when no sender, receiving-link, busy-PC or screen window covers it: the router's."""
+        """16 S-66..S-69: a second with a problem starts the Router Logger at once (GAP-235,
+        2026-12-05 user "firmware logging은 바로 해야지": the router's log of a stall is wanted
+        while it lasts) unless a sender, receiving-link, busy-PC or screen window already
+        covers it. It is still judged after ``LOGGER_JUDGE_S`` (a sender's own trouble may
+        be said a moment after its loss): one that turns out not the router's is said, so
+        that log is known for what it is. While it logs or saves, a problem waits for that
+        judgment, then goes to ``trigger`` (which counts the router's ones then)."""
         cfg = self.router_logger.cfg
         of = getattr(self._rules, "logger_reasons", None)
         if cfg is not None and of is not None and self.state is RunState.RUNNING:
             why = of(rec, float(cfg["jitter_ms"]))
+            started = False
+            if why and getattr(self.router_logger, "state", "idle") == "idle":
+                started = self._routers(device, now) and self.router_logger.trigger(
+                    "; ".join(why), device
+                )
             if why:
-                self._logger_wait.append((now + LOGGER_JUDGE_S, now, device, why))
+                self._logger_wait.append((now + LOGGER_JUDGE_S, now, device, why, started))
         due = [w for w in self._logger_wait if w[0] <= now]
         self._logger_wait = [w for w in self._logger_wait if w[0] > now][-100:]
-        for _, at, dev, why in due:
+        for _, at, dev, why, started in due:
+            if started:
+                if not self._routers(dev, at):
+                    self._event("ZL-INFO", "info", "Router Logger: the problem that started "
+                                f"it ({dev} {'; '.join(why)}) turned out to be the sender's or "
+                                "the receiving PC's, not the router's", dev)  # fmt: skip
             # one start; the others of the router's are counted while it logs (each goes
             # to trigger, which counts it then: 2026-11-21 review, they were dropped)
-            if self._routers(dev, at):
+            elif self._routers(dev, at):
                 self.router_logger.trigger("; ".join(why), dev)
 
     def _routers(self, device: str, at: float, until: float | None = None) -> bool:
@@ -2842,6 +2915,14 @@ class RunController:
         self.bus.publish(Event(code, level, text, device=device, data=payload))
 
 
+class _RetryPrimed(Exception):
+    """Warm-up: only tablets have no video by multicast; start again primed."""
+
+    def __init__(self, plan: Any, missing: list[str], ready: list[str]) -> None:
+        super().__init__("retry primed")
+        self.plan, self.missing, self.ready = plan, missing, ready
+
+
 def _local_ips() -> dict[str, str]:
     """This PC's physical cards with an IPv4 address (NET-019)."""
     return {x.nic: x.ip for x in read_links(wifi_of=lambda nic: None) if x.ip}
@@ -2859,7 +2940,7 @@ TROUBLE_AFTER_S = 2.0
 SENDER_BEFORE_S = 2.0
 SENDER_AFTER_S = 4.0
 GRACE_S = 3.0  # a cell waits this long for late trouble events before it is judged
-LOGGER_JUDGE_S = GRACE_S  # a problem waits as long before it starts the Router Logger
+LOGGER_JUDGE_S = GRACE_S  # a problem is judged the router's (or not) this long after
 SECONDS_KEPT = 900  # 1-second records per receiver: a 5-minute cell plus room
 RUN_STEP_S = 1.5  # trouble events this close are seconds in a row (trouble_min_run)
 STOP_WAIT_LOG_S = 5.0  # a Stop that waited longer says what for (2026-10-09)
@@ -2985,6 +3066,17 @@ def _wait_idle(client: NodeClient, limit_s: float = 30.0) -> None:
     raise ZlError("DSC-014", "The node did not finish stopping", "It stayed busy for 30 s.")
 
 
+def _problems_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """F25 for a recovered run: the warnings and errors its events.log kept (the crashed
+    service's problem board is gone), one row per code and device."""
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for e in events:
+        if e.get("level") in ("warn", "error"):
+            key = (str(e.get("code")), str(e.get("device") or ""))
+            rows.setdefault(key, {"code": key[0], "level": e["level"], "device": key[1]})
+    return list(rows.values())
+
+
 def _versions_of(infos: dict[str, dict[str, Any]], plan: dict[str, Any]) -> dict[str, Any]:
     """02 10 ``versions`` ``app`` and ``tools`` (2026-11-28: both were always null, so F24 could
     not see a tool or app change): each device's tools from its Start ``/v1/info`` ({tool:
@@ -3008,6 +3100,7 @@ def _links_of(infos: dict[str, dict[str, Any]]) -> dict[str, dict[str, int]] | N
     return {n: v for n, v in out.items() if v} or None
 
 
+NOTED_OFF_TEST = ("ZL-NET-015", "ZL-NET-016", "ZL-NET-017")  # a card not in the test: noted
 DUT_INFO_WAIT_S = 6.0  # the report waits this long at most for the router's description
 RUN_EVENTS_MAX = 100_000  # events kept for the analysis (100 h, bounded, 11-ui 1.4)
 OFFSET_SAMPLES = 600  # heartbeat samples per receiver for its clock offset (D39)

@@ -94,6 +94,7 @@ CELL_ROWS: list[tuple[str, CellInput, Color]] = [
     ("loss inside a sender window", _ok(lost=40, sender_s=3, sender_lost=40), Color.PURPLE),
     ("loss partly outside", _ok(lost=41, sender_s=3, sender_lost=40), Color.RED),
     ("wired link down", _ok(lost=40, link_s=5, link_lost=40), Color.GREY),
+    ("tablet app was down (TAB-003)", _ok(down_s=30), Color.GREY),
     ("sender slow only", _ok(slow_s=2), Color.YELLOW),
     ("playback issue, clean packets", _ok(playback_issue_with_clean_packets=True), Color.YELLOW),
     ("too few packets", CellInput(has_data=True, received=999, bitrate_avg_bps=35e6), Color.RED),

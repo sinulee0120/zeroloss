@@ -5,6 +5,7 @@ answer is written down instead of stopping the rest."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -39,7 +40,10 @@ def test_sizes_and_what_raw_only_removes(tmp_path: Path) -> None:
     make_run(tmp_path, "R2", raw=50)
     outside = tmp_path.parent / "keep.txt"
     outside.write_text("x")
-    (tmp_path / "R2" / "link").symlink_to(tmp_path.parent)  # a link: removed, never followed
+    # a link: removed, never followed. Windows without the symlink right (no Developer
+    # Mode) cannot make one: the rest still runs
+    with contextlib.suppress(OSError):
+        (tmp_path / "R2" / "link").symlink_to(tmp_path.parent)
     assert run_storage.list_runs(tmp_path)["R1"] == {"bytes": 1110, "raw_bytes": 1010}
     got = run_storage.delete(tmp_path, "R1", raw_only=True)
     assert got == {"deleted_bytes": 1010, "left_bytes": 100, "errors": []}

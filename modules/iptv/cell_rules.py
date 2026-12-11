@@ -31,6 +31,7 @@ class CellInput:
     lost: int = 0  # includes packets that arrived after the reorder window
     host_drops: int = 0  # receiver's own socket/NIC drops in the same cell
     scan_lost: int = 0  # lost in seconds the receiver itself scanned for Wi-Fi (R-25)
+    down_s: int = 0  # seconds of the cell without data: the tablet app was down (TAB-003)
     jitter_max_ms: float = 0.0
     pdv_pp_ms: float | None = None  # transit delay range in the cell (RFC 5481 PDV)
     wireless: bool = False  # the receiver takes the stream over Wi-Fi (its own PDV limit)
@@ -76,7 +77,7 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
     network_loss = rest - receiver_loss
     p1 = max(0, c.p1_errors - c.sender_p1 - c.link_p1)
     jitter = c.jitter_max_ms if c.jitter_outside_ms is None else c.jitter_outside_ms
-    explained = c.sender_s > 0 or c.link_s > 0  # a short cell may be short because of it
+    explained = c.sender_s > 0 or c.link_s > 0 or c.down_s > 0  # a short cell's reason
 
     red = []
     if network_loss > 0:
@@ -105,6 +106,8 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
             grey.append(f"{what} while the receiver link was down")
         else:
             red.append(what)
+    if c.down_s > 0:  # 05 5.3 grey "보고 누락": nothing was measured then, not even loss
+        grey.append(f"no data for {c.down_s} s (the receiver's app was started again)")
     if c.link_s > 0 and (c.link_lost or c.link_p1 or short):
         grey.append(f"receiver link down for {c.link_s} s (lost {c.link_lost}, P1 {c.link_p1})")
 

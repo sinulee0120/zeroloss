@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -204,3 +205,21 @@ def test_a_primed_clip_says_the_unicast_it_was() -> None:
     assert ip[12:16] == bytes([100, 64, 0, 1]) and ip[16:20] == bytes([172, 30, 1, 11])
     assert struct.unpack("!HH", ip[20:24]) == (5144, 5104)
     assert ev._checksum(ip[:10] + b"\0\0" + ip[12:20]) == struct.unpack("!H", ip[10:12])[0]
+
+
+def test_a_clips_work_rests_by_time_whatever_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-10: 0.5 ms every 500 packets was ~30 ms of work between rests on the T460,
+    and its receiving fell behind by half while a clip was made. Now 2 ms, then 2 ms."""
+    clock = [0.0]
+    rests: list[float] = []
+
+    def look() -> float:
+        clock[0] += 0.0011  # a slow CPU: 1.1 ms of work between two looks at the clock
+        return clock[0]
+
+    monkeypatch.setattr(time, "perf_counter", look)
+    monkeypatch.setattr(time, "sleep", rests.append)
+    for i in range(32 * 9):
+        ev._breathe(i)
+    assert rests == [ev.REST_S] * 4  # every 2 ms of work
+    assert ev.WORK_S <= 0.002 and ev.REST_S >= ev.WORK_S

@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from core.blocks.cpu_watch import CpuWatch, top_processes
 from core.lifecycle.state_flow import State
 from core.node import Node
@@ -26,6 +28,7 @@ def test_more_than_ten_seconds_above_ninety() -> None:
     assert w.reset() == "end" and w.reset() is None
 
 
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="reads /proc (Linux nodes only)")
 def test_top_processes_names_a_busy_program() -> None:
     """The busy program is another process: a thread spinning in this one holds the GIL,
     so reading /proc here would wait until it stopped (the reading saw nothing)."""

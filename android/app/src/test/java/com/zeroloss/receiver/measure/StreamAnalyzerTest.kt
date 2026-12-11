@@ -77,6 +77,35 @@ class StreamAnalyzerTest {
         assertEquals(0, r.getLong("lost"))
     }
 
+    /** 2026-12-05 (20 GAP-233): a datagram swapped with its neighbour made CC errors. */
+    @Test fun aReorderedDatagramIsNoCcError() {
+        fun pkt(i: Int): ByteArray {
+            val b = rtp(i, i * 900L).copyOf(12 + 2 * 188)
+            for (k in 0..1) {
+                val o = 12 + k * 188
+                b[o] = 0x47; b[o + 1] = 0x01; b[o + 2] = 0x00
+                b[o + 3] = (0x10 or ((2 * i + k) and 0x0F)).toByte()
+            }
+            return b
+        }
+        for (late in listOf(1, 30)) { // the next one, or 30 packets (300 ms) later
+            val a = StreamAnalyzer(ch = 1)
+            val order = (0 until 100).toMutableList()
+            order.remove(50)
+            order.add(50 + late, 50)
+            val buf = ByteArray(12 + 2 * 188) // one reused receive buffer, as the socket does
+            order.forEachIndexed { n, i ->
+                pkt(i).copyInto(buf)
+                a.onDatagram(buf, buf.size, n * 10 * ms)
+            }
+            val r = a.second(1000 * ms)
+            assertEquals(1, r.getLong("reo"))
+            assertEquals(0, r.getLong("cc"))
+            assertEquals(0, r.getLong("p1"))
+            assertEquals(0, r.getLong("lost"))
+        }
+    }
+
     @Test fun notRtpIsCountedAndSkipped() {
         val a = StreamAnalyzer(ch = 1)
         val ts = ByteArray(188).also { it[0] = 0x47 }

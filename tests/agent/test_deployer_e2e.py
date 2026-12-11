@@ -80,6 +80,10 @@ def lab(tmp_path: Path) -> Iterator[tuple[Deployer, NodeProcess, Client]]:
         time.sleep(0.2)
     dep = Deployer(layout, link, "127.0.0.1", 0, build="20260925.1200", watch_s=3.0, poll_s=0.5)
     dep.start()
+    end = time.monotonic() + 10  # the watch has seen the node answer: from now on a hang is
+    while dep._seen is None:  # 3 s, before that a node still starting gets 90 s (GAP-212)
+        assert time.monotonic() < end, "the Deployer never saw the node"
+        time.sleep(0.1)
     yield dep, node, Client(dep.port)
     dep.stop()
     node.stop()

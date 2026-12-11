@@ -28,6 +28,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 2026-12-03 (R20261203-201043): tablet-2's lock screen came up over the app, which
+        // went on "resumed" underneath it with no picture; bringing it to the front did not
+        // help. The screen is shown above the lock screen (it does not unlock the tablet:
+        // nothing else is reachable) and turns the display on when the node starts it.
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
         video = PlayerView(this).apply { useController = false; setKeepContentOnPlayerReset(true) }
         text = TextView(this).apply {
             textSize = 16f

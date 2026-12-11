@@ -3,14 +3,18 @@ summarized like a PC receiver's, from the first second with packets and the PAT.
 
 from __future__ import annotations
 
+import json
+import math
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 
 from core.blocks.tablets import TabletError
-from core.events.bus import EventBus
+from core.events.bus import Event, EventBus
 from core.protocol.envelope import ZlError
+from core.records.jsonl import read_jsonl
 from modules.iptv.receiver.tablet import TabletConfig, TabletReceiver
 
 
@@ -29,6 +33,8 @@ class FakeTablets:
         self.recorded: list[int] = []
         self.held: list[str] = []
         self.rejoined: list[tuple[str, str, str]] = []
+        self.app_alive = True  # TAB-003: the app's process (pidof)
+        self.adb_gone = False  # the tablet itself is not reached (TAB-001)
 
     def app_uids(self, serial: str) -> set[int]:
         return {10123}
@@ -47,6 +53,11 @@ class FakeTablets:
             raise TabletError("record the screen", "screenrecord: not found")
         self.recorded.append(seconds)
         out.write_bytes(b"mp4 of the screen")
+
+    def log_slice(self, serial: str, out: Path) -> None:
+        if self.away:
+            raise TabletError("read the tablet's log", "not answering")
+        out.write_text("# tablet clock 1 s, this PC 1 s\nWifiClientModeImpl: rx\n")
 
     def screenshot(self, serial: str, out: Path) -> None:
         if self.away:
@@ -85,7 +96,14 @@ class FakeTablets:
 
     def start_app(self, serial: str) -> dict[str, Any]:
         self.started_app += 1
+        if not self.app_alive:  # started again: a new process, its numbering from 0
+            self.app_alive, self.away, self.records = True, False, []
         return {"started": True}
+
+    def app_running(self, serial: str) -> bool:
+        if self.adb_gone:
+            raise TabletError("read the app process", "adb: device 'R1' not found")
+        return self.app_alive
 
     def call(
         self, serial: str, method: str, path: str, params: dict[str, Any] | None = None
@@ -291,6 +309,24 @@ def test_the_tablets_own_drops_go_on_the_second_and_the_cell(tmp_path: Path) -> 
     assert cells[0]["receiver"]["host_drops"] == 1
 
 
+def test_two_seconds_in_one_pull_both_carry_the_counters(tmp_path: Path) -> None:
+    """2026-12-05 (R20261205-165529): the app's second and this side's pull drift, so a
+    pull now and then brings two seconds; the first had no hd nd ne ue ub at all (231 of
+    3,604 seconds "not measured"). Both carry them, the rise on the last one."""
+    fake = FakeTablets()
+    r = receiver(tmp_path, fake)
+    r.start()
+    fake.records = [rec(1), rec(2), rec(3)]
+    r._pull()
+    fake.records += [rec(4), rec(5, lost=1)]
+    fake.counters = {**fake.counters, "hd": 1}
+    r._pull()
+    r.stop()
+    rows = [x for x in read_jsonl(next(tmp_path.rglob("*_h000.jsonl"))) if x["type"] == "s"]
+    assert all(all(key in x for key in ("hd", "nd", "ne", "ue", "ub")) for x in rows)
+    assert [x["hd"] for x in rows[-2:]] == [0, 1]
+
+
 def test_the_wifi_standard_and_width_go_on_every_second(tmp_path: Path) -> None:
     """2026-10-24 user: "11ax로 붙었는지 bandwidth는 80Mhz인지 … 정보가 하나도 없네"."""
     fake = FakeTablets()
@@ -363,7 +399,10 @@ def test_keep_holds_the_network_it_is_on_and_an_open_one_can_be_joined_again() -
 
     fake = Keep()
     m = IptvModule()
-    m.node = SimpleNamespace(tablets=fake, bus=EventBus())
+    bus = EventBus()
+    said: list[Event] = []
+    bus.subscribe(said.append)
+    m.node = SimpleNamespace(tablets=fake, bus=bus)
     held = m._join_wifi("tablet-1", "A1", None)
     assert held is not None and (held.ssid, held.security) == ("TV", "Open")
     fake.ssid = "Home"
@@ -371,6 +410,13 @@ def test_keep_holds_the_network_it_is_on_and_an_open_one_can_be_joined_again() -
     assert held is not None and (held.ssid, held.security) == ("Home", None)
     fake.ssid = None
     assert m._join_wifi("tablet-1", "A1", None) is None  # on no network: nothing to hold
+    # 2026-12-10 R20261210-205154: it was "no video after warm-up" with no cause
+    off = [e for e in said if e.code == "ZL-TAB-005"]
+    assert len(off) == 1 and "not connected to any Wi-Fi" in off[0].text
+    assert off[0].device == "tablet-1"
+    # the Controller names a node's event by data.device (R20261210-221153: it went under
+    # t460-rx, and R-01 still blamed the router)
+    assert off[0].data["device"] == "tablet-1"
 
 
 def test_a_trouble_second_keeps_the_tablets_screen_as_evidence(tmp_path: Path) -> None:
@@ -405,13 +451,14 @@ def test_a_trouble_second_keeps_the_tablets_screen_as_evidence(tmp_path: Path) -
             t.join(5)
     folder = tmp_path / "raw" / "tablet-1"
     kept = sorted(p.suffix for p in folder.glob("*_ev_e*"))
-    assert kept == [".jpg", ".json", ".mp4"] and fake.recorded == [8]  # 3 s buffer + 5 s
+    assert kept == [".jpg", ".json", ".mp4", ".txt"] and fake.recorded == [8]  # 3 s buffer + 5 s
     assert all(record_run(p.name) == ("R1", None) for p in folder.glob("*_ev_e*"))
     info = json.loads(next(folder.glob("*_ev_e*.json")).read_text(encoding="utf-8"))
     assert info["why"] == ["CC errors 4", "lost 15 in that and the next 5 s"]
     assert info["picture"].endswith(".jpg")
     assert info["video"].endswith(".mp4") and info["recorded_utc"]
     assert drawn[0][0] == ".mp4" and abs(drawn[0][1] - 1.7) < 1e-9  # 3 s buffer - 1.3 s
+    assert info["log"].endswith(".txt")  # the tablet's Wi-Fi lines: they roll over in ~2 h
     r.stop()
 
 
@@ -429,7 +476,7 @@ def test_a_tablet_that_cannot_record_its_screen_keeps_one_frame(tmp_path: Path) 
         if t.name.endswith("-screen"):
             t.join(5)
     kept = sorted(p.suffix for p in (tmp_path / "raw" / "tablet-1").glob("*_ev_e*"))
-    assert kept == [".json", ".png"]
+    assert kept == [".json", ".png", ".txt"]
     r.stop()
 
 
@@ -462,3 +509,133 @@ def test_primed_flows_of_two_receivers_on_one_channel_are_apart() -> None:
         "sender_ip": "100.64.0.1", "p": 5144, "q": 5145}  # fmt: skip
     with pytest.raises(ZlError):
         _tablet_prime({"p": 5144, "q": 5145})
+
+
+def test_a_tablet_back_on_usb_clears_its_tab_001(tmp_path: Path) -> None:
+    """2026-12-03 (R20261128-133034: 18 TAB-001, not one "answers again" in the run's log):
+    the Controller takes a node's info only when it says what it clears, so every absence
+    stayed open on the Problems board and in the report."""
+    fake = FakeTablets()
+    seen: list[Any] = []
+    bus = EventBus()
+    bus.subscribe(seen.append)
+    waits = iter([False, False, False, True])
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: next(waits))  # type: ignore[arg-type]
+    answers = iter([False, False, True])
+
+    def pull() -> None:
+        if not next(answers):
+            raise TabletError("tablet app", "adb: device 'R1' not found")
+
+    r._pull = pull  # type: ignore[method-assign]
+    r._pull_rounds()
+    said = [(e.code, (e.data or {}).get("clears")) for e in seen]
+    assert said == [("ZL-TAB-001", None), ("ZL-INFO", ["ZL-TAB-001"])]  # once each
+    assert not r._away
+
+
+def _said(bus: EventBus) -> list[Any]:
+    seen: list[Any] = []
+    bus.subscribe(seen.append)
+    return seen
+
+
+def test_an_app_that_stopped_is_started_again_and_warms_up_anew(tmp_path: Path) -> None:
+    """09 TAB-003 (2026-12-04 kill test, R20261204-223004): the app force-stopped 3 min in
+    stayed down for the rest of the test, said as "the tablet does not answer"."""
+    fake = FakeTablets()
+    bus = EventBus()
+    seen = _said(bus)
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)  # start's own pull thread ends at once
+    fake.records = [rec(i) for i in range(1, 6)]
+    r._pull()
+    measured = r._e
+    assert r.measuring and measured > 0
+    fake.away, fake.app_alive = True, False  # am force-stop
+    r._took_at = time.monotonic() - 20  # the last second was taken 20 s ago
+    posts = sum(1 for c in fake.calls if c[0] == "POST")
+    r._restart_tried = -math.inf
+    pulls = 0
+
+    def pull() -> None:
+        nonlocal pulls
+        pulls += 1
+        if pulls == 2:  # the app started again has the stream: numbering from 1
+            fake.records = [rec(i) for i in range(1, 6)]
+        TabletReceiver._pull(r)
+
+    r._pull = pull  # type: ignore[method-assign]
+    waits = iter([False] * 8 + [True])
+    r._wait = lambda s: next(waits)
+    r._pull_rounds()
+    codes = [(e.code, e.level, (e.data or {}).get("clears")) for e in seen]
+    assert ("ZL-TAB-001", "error", None) not in codes  # not the tablet's absence
+    assert ("ZL-TAB-003", "warn", None) in codes
+    assert ("ZL-INFO", "info", ["ZL-TAB-003", "ZL-TAB-001"]) in codes
+    assert fake.started_app == 2
+    assert sum(1 for c in fake.calls if c[0] == "POST") == posts + 1  # same start again
+    assert r._e >= measured + 19  # the 20 s it was down are not squeezed out of the timeline
+    assert r.last_1s is not None and r.last_1s["e"] == r._e - 1
+    took = [json.loads(x) for x in next((tmp_path / "raw" / "tablet-1").glob("*.jsonl"))
+            .read_text(encoding="utf-8").splitlines()[1:]]  # fmt: skip
+    assert [x.get("dn") for x in took if x.get("dn")] == [19]  # once, on its first second back
+    r.stop()
+
+
+def test_an_app_android_started_anew_is_told_to_receive_again(tmp_path: Path) -> None:
+    """TAB-003/004: Android brings a crashed app's service back (START_STICKY): it answers
+    but receives nothing, and its record numbering begins again."""
+    fake = FakeTablets()
+    bus = EventBus()
+    seen = _said(bus)
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+    fake.records = [rec(i) for i in range(1, 9)]
+    r._pull()
+    assert r._thread is not None
+    r._thread.join(5)
+    fake.records = [rec(1, rx=0, pat=0)]  # the new process: numbering from 1, no stream
+    waits = iter([False, True])
+    r._wait = lambda s: next(waits)
+    r._pull_rounds()
+    assert [e.code for e in seen if e.code == "ZL-TAB-003"] == ["ZL-TAB-003"]
+    assert fake.started_app == 2 and r._rewarm
+    r.stop()
+
+
+def test_a_tablet_adb_cannot_reach_is_tab_001_not_an_app_restart(tmp_path: Path) -> None:
+    fake = FakeTablets()
+    bus = EventBus()
+    seen = _said(bus)
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)
+    fake.away, fake.adb_gone = True, True
+    waits = iter([False, False, True])
+    r._wait = lambda s: next(waits)
+    r._pull_rounds()
+    assert [e.code for e in seen if e.code.startswith("ZL-TAB")] == ["ZL-TAB-001"]
+    assert fake.started_app == 1
+    r.stop()
+
+
+def test_a_restart_that_stop_overtakes_leaves_the_app_stopped(tmp_path: Path) -> None:
+    """TAB-003: Stop waits 10 s for the pull thread, a restart can wait 20 s for the app;
+    an app started after the test stopped would go on receiving."""
+    fake = FakeTablets()
+    bus = EventBus()
+    seen = _said(bus)
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)
+    fake.away, fake.app_alive = True, False
+    r._halt.set()  # Stop pressed while the app is started again
+    r._app_stopped("the app is not running on the tablet")
+    paths = [p for m, p, _ in fake.calls if m == "POST"]
+    assert paths[-2:] == ["/v1/receiver/start", "/v1/receiver/stop"]
+    assert [e.level for e in seen if e.code == "ZL-TAB-003"] == ["warn"]  # no "could not"

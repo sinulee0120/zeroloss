@@ -45,6 +45,7 @@ from agent.deployer.win_update_pause import for_this_pc
 API = 1
 PORT = 10991
 WATCH_S = 10.0  # SYS-009: no answer for this long -> restart
+START_GRACE_S = 90.0  # ... but a node that has not answered since its start: this long
 POLL_S = 1.0
 MAX_PACKAGE = 2 * 1024**3
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(zlm|zlp|zlt)$")
@@ -82,6 +83,7 @@ class Deployer:
         watch: bool = True,
         watch_s: float = WATCH_S,
         poll_s: float = POLL_S,
+        start_grace_s: float = START_GRACE_S,
         os_name: str | None = None,
         owner: str | None = None,
         launcher: Launcher | None = None,
@@ -108,6 +110,7 @@ class Deployer:
         )  # fmt: skip
         self.boot_id = str(uuid.uuid4())
         self.watch_s, self.poll_s, self.watching = watch_s, poll_s, watch
+        self.start_grace_s = start_grace_s
         self.restarts = 0
         self._seen: dict[str, Any] | None = None
         self._op = threading.Lock()
@@ -173,6 +176,12 @@ class Deployer:
 
     def _watch_loop(self) -> None:
         last_ok = time.monotonic()
+        # 2026-12-03 receiverPC (T460 boot 19:58: the node started at :27, the Deployer at
+        # :28 and killed it at :40 as "not answering for 10 s"; its second start took 14 s;
+        # the same on 11-26): a node that has not answered since it started is still
+        # starting, which can take more than 10 s at boot. It gets START_GRACE_S; after its
+        # first answer the 10 s rule holds
+        answered = False
         while not self._halt.wait(self.poll_s):
             if self._op.locked() or self.node_stopped or self.updates.open:  # our own
                 last_ok = time.monotonic()  # restarts, stopped on purpose, an update
@@ -181,9 +190,10 @@ class Deployer:
             self._hold_updates()
             self._import_media()
             now = time.monotonic()
+            limit = self.watch_s if answered else max(self.watch_s, self.start_grace_s)
             if self._seen is not None:
-                last_ok = now
-            elif now - last_ok >= self.watch_s:
+                last_ok, answered = now, True
+            elif now - last_ok >= limit:
                 self.restarts += 1
                 why = f"not answering for {self.watch_s:g} s"
                 note = {"utc": utc_now(), "reason": why, "restarts": self.restarts}
@@ -193,7 +203,8 @@ class Deployer:
                     self.agent.service.restart()
                 except Exception as e:  # the next round tries again
                     self.log("error", f"ZL-SYS-009 restart failed: {e!r}")
-                last_ok = time.monotonic()  # give the new node the same time to answer
+                last_ok = time.monotonic()  # the new node starts: the start grace again
+                answered = False
 
     def _hold_updates(self) -> None:
         """SYS-005: automatic updates off while the node is in a test; logged on change."""

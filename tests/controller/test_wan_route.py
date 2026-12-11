@@ -104,3 +104,26 @@ def test_the_sender_wifi_is_only_advised_once_a_test() -> None:
     r._advise_sender_wifi({"links": links}, "")
     r._advise_sender_wifi({"links": links}, "CH1 sending fell behind real time")
     assert len(told) == 1 and told[0][0] == "ZL-NET-025" and "wlo1 (192.168.0.27)" in told[0][1]
+
+
+def test_net023_closes_when_the_route_works_again() -> None:
+    """2026-12-04: raised by an idle check while this PC's cable was out, NET-023 stayed open
+    for hours after the cable came back and the route worked."""
+    from types import SimpleNamespace
+
+    from controller.run import RunController
+
+    said: list[tuple[str, dict[str, Any]]] = []
+    answers = ["could not route 10.0.0.0/24: no single wired card with a router",
+               "could not route 10.0.0.0/24: no single wired card with a router",
+               "10.0.0.0/24 already through 172.30.1.254 on Ethernet",
+               "10.0.0.0/24 already through 172.30.1.254 on Ethernet"]  # fmt: skip
+    rc = SimpleNamespace(
+        devices=SimpleNamespace(all=lambda: []), wan_route=lambda: answers.pop(0),
+        wan_route_to=lambda subnet: "", _wan_route_failed=False,
+        _event=lambda code, level, text, device="", **d: said.append((code, d)),
+    )  # fmt: skip
+    for _ in range(4):
+        RunController._route_to_wan(rc)  # type: ignore[arg-type]
+    assert [c for c, _ in said] == ["ZL-NET-023", "ZL-NET-023", "ZL-INFO"]
+    assert said[2][1]["clears"] == ["ZL-NET-023"]

@@ -148,3 +148,27 @@ def test_a_route_to_an_earlier_routers_gateway_is_not_fine() -> None:
     first = args.split(" & ")[:2]
     assert first == ["/c route delete 10.0.0.0 mask 255.255.255.0 192.168.1.1",
                      "route add 10.0.0.0 mask 255.255.255.0 172.30.1.254 if 7"]  # fmt: skip
+
+
+def test_a_sender_that_does_not_answer_is_not_a_failed_move(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-04: this PC's cable came out; the sender, last seen on its other card, did not
+    answer there either, and the board said "could not leave 100.64.0.1" though no move was
+    tried. Only a move that failed is SND-028."""
+    from core.protocol.envelope import ZlError
+
+    svc, _, said = _svc("10.0.0.2", monkeypatch)
+
+    def unreachable(*a: Any, **k: Any) -> Any:
+        raise ZlError("DSC-002", "Cannot reach probook-sender", "", "")
+
+    class Gone:
+        get = command = unreachable
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(service_mod, "NodeClient", lambda *a: Gone())
+    ControllerService._wan_range_move(svc, ROW)
+    assert said == []

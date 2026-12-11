@@ -59,6 +59,7 @@ class SeqTracker:
         self._window_ns = reorder_window_ms * NS_PER_MS
         self._keep_bursts = keep_bursts
         self.stats = SeqStats()
+        self.last_ext: int | None = None  # the last packet's number when it was kept (in_order)
         self._ssrc: int | None = None
         self._reset_segment()
 
@@ -77,6 +78,7 @@ class SeqTracker:
 
     def on_packet(self, seq: int, rtp_ts: int, ssrc: int, arrival_ns: int) -> None:
         """Feed one RTP packet in arrival order."""
+        self.last_ext = None  # a copy, a late one or one before the join: not kept
         self.advance(arrival_ns)
         if self._ssrc is None:
             self._ssrc = ssrc
@@ -191,6 +193,7 @@ class SeqTracker:
         # Older than anything we track (before the join point): ignore, not an error.
 
     def _mark_received(self, ext: int) -> None:
+        self.last_ext = ext
         self._seen.add(ext)
         self.stats.received += 1
         self._prune()

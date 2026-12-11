@@ -22,7 +22,8 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from agent.desktop.link import DesktopLink
-from agent.desktop.screen_guard import Bus, ScreenGuard
+from agent.desktop.screen_guard import Bus, ScreenGuard, WinScreen
+from agent.desktop.supervise import CHILD, START_AGAIN, supervise
 from agent.desktop.view import ACTIVE, StatusView, status_view
 from agent.desktop.window import StatusWindow
 from core.blocks.tool_dirs import add_windows_tool_dirs
@@ -86,7 +87,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=LOCAL_PORT, help="the node's local port")
     ap.add_argument("--modules", type=Path, default=INSTALLED_MODULES, help="module folder")
     ap.add_argument("--data", type=Path, default=None, help="this Desktop's own folder")
+    ap.add_argument(CHILD, action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    given = list(sys.argv[1:] if argv is None else argv)
+    if getattr(sys, "frozen", False) and not args.child:  # the installed Desktop
+        return supervise(given)  # GAP-224: started again when it dies, not after Quit
     add_windows_tool_dirs()  # Windows node setup: the bundled mpv (06 4.2, 2026-11-21)
     prepare_hidpi()
     app = QApplication(sys.argv[:1])
@@ -167,6 +172,9 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(sys, "frozen", False) and built and built != own and not link.running_jobs:
             link.stop()
             server.close()
+            if args.child:  # the watcher starts the new build at once (GAP-224)
+                app.exit(START_AGAIN)
+                return
             os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
     own = read_build()
@@ -180,8 +188,11 @@ def main(argv: list[str] | None = None) -> int:
     return code
 
 
-def _screen_guard(link: DesktopLink) -> ScreenGuard | None:
-    """RCV-006: hold off screen blanking while the player plays (session D-Bus)."""
+def _screen_guard(link: DesktopLink) -> ScreenGuard | WinScreen | None:
+    """RCV-006: hold off screen blanking while the Desktop runs (session D-Bus; Windows:
+    the display kept on)."""
+    if sys.platform == "win32":
+        return WinScreen()
     try:
         bus = Bus()
     except Exception:  # no Qt D-Bus here (Windows comes with V18): nothing to hold

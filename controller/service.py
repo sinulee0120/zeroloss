@@ -299,7 +299,7 @@ class ControllerService:
         if self.devices.unreadable:  # SYS-011: started without it, told once (GAP-117)
             self.node.bus.publish(Event("ZL-SYS-011", "error", self.devices.unreadable))
         # F10 / CTL-003: a run a crashed Controller left behind gets its report now
-        threading.Thread(target=self.run.recover_unfinished, name="recovery", daemon=True).start()
+        threading.Thread(target=self._recover, name="recovery", daemon=True).start()
         self._watch_thread = threading.Thread(target=self._storage_watch, name="storage-watch",
                                               daemon=True)  # fmt: skip
         self._watch_thread.start()
@@ -533,6 +533,7 @@ class ControllerService:
             return  # answering where it is, or not a sender on the router WAN side
         port = int(row.get("port") or dev.port)
         client = NodeClient(addrs[0], port, self.run.boot_id, dev.name)
+        moving = False  # SND-028 is for a move that failed, not for a reading that did
         try:
             st = client.get("/v1/wan", timeout_s=5.0)
             if st.get("state") != "ready" or st.get("server_ip") != dev.host:
@@ -549,9 +550,15 @@ class ControllerService:
             if self.run.state not in (RunState.IDLE, RunState.FAULT):
                 return
             why = f"the router uses {net_of(dev.host)} itself ({taken} answered for {dev.host})"
+            moving = True
             got = client.command("/v1/wan", self.run.generation, None, timeout_s=60.0,
                                  move=True, why=why)  # fmt: skip
         except ZlError as e:
+            if not moving:
+                # 2026-12-04: the Controller PC lost its own network (cable out); the
+                # sender, last seen on its other card, did not answer there, and the board
+                # said it "could not leave 100.64.0.1" though nothing was tried
+                return
             self.node.bus.publish(Event("ZL-SND-028", "warn",
                                         f"{dev.name} could not leave {dev.host}: {e.what}",
                                         device=dev.name))  # fmt: skip
@@ -1073,8 +1080,14 @@ class ControllerService:
             own.unlink(missing_ok=True)
         return {"path": str(out), "bytes": out.stat().st_size, "nodes": nodes}
 
+    def _recover(self) -> None:
+        """F10 / CTL-003, then those tests are over for the Problems board too."""
+        for run_id in self.run.recover_unfinished():
+            self.problems.end_run(run_id)
+
     def _test_ended(self) -> None:
         self.problems.resolve_all("test ended")
+        self.problems.end_run(self.run.run_id)
         with self._low_lock:  # still low: told again at the next check (09 SYS-010)
             self._low = {}
 

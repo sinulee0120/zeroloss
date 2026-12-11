@@ -101,6 +101,11 @@ def test_random_writes_always_leave_closed_consistent_files(
             written.append(e)
             e += step
         if crash:
+            # the process died: the OS closed its file, no footer written (on Windows an
+            # open file cannot be removed with the folder)
+            if r._file is not None:
+                r._file.close()
+                r._file = None
             last = sorted(folder.glob("*.jsonl"))[-1]
             if partial:
                 with last.open("a", encoding="utf-8") as f:

@@ -132,6 +132,7 @@ class SenderSession:
         self._watch: threading.Thread | None = None
         self._silent = 0  # seconds in a row without a rate report
         self._rate_bad = False  # SND-016/017 said since the rate was last right
+        self._slow_owed: int | None = None  # a slow second waiting for the next (SND-017)
         self._late_said = False  # SND-025 said since the pacing was last on time
 
     # ---------------------------------------------------------------- commands
@@ -276,6 +277,36 @@ class SenderSession:
     def _of_target(self, bps: float) -> str:
         return f"{bps / 1e6:.2f} of {self.cfg.muxrate_bps / 1e6:.2f} Mbps"
 
+    def _judge_rate(self, rate: int) -> None:
+        """One second's rate from tsp's bitrate monitor.
+
+        2026-12-10 (senderPC, R20261205-102044 / -125746 / -144516): three single "slow"
+        seconds (34.50-34.64 of 35.00 Mb/s), each followed by one above it (35.23), while
+        every receiver got its usual count; the report said "Sending fell behind for a
+        moment". The monitor counts what tsp handed the pacer in a 1-second window of its
+        own; the pacer sends from its buffer at the set rate. A slow second whose next one
+        makes up the shortfall (the two within ``SLOW_TOLERANCE`` of one second's target)
+        is the window, not the sending: it waits one second to be told."""
+        target = self.cfg.muxrate_bps
+        owed, self._slow_owed = self._slow_owed, None
+        if owed is not None and owed + rate < 2 * target - target * SLOW_TOLERANCE:
+            self._slow(owed)  # the next second did not make it up
+        if rate < target * (1 - UNSTABLE_TOLERANCE):
+            self._rate_bad = True
+            self._event("ZL-SND-016", "warn", f"CH{self.cfg.ch} unstable: {self._of_target(rate)}")
+        elif rate < target * (1 - SLOW_TOLERANCE):
+            self._slow_owed = rate
+        elif self._rate_bad:
+            # 2026-11-27 R20261127-011120: one slow second stayed on the Problems board
+            # and the report said "open at the end"; nothing said it was over (02 8)
+            self._rate_bad = False
+            self._event("ZL-INFO", "info", f"CH{self.cfg.ch} rate right again: "
+                        f"{_mbps(rate)}", clears=["ZL-SND-016", "ZL-SND-017"])  # fmt: skip
+
+    def _slow(self, rate: int) -> None:
+        self._rate_bad = True
+        self._event("ZL-SND-017", "warn", f"CH{self.cfg.ch} slow: {self._of_target(rate)}")
+
     def _watch_once(self) -> bool:
         """One look (every second); False when there is nothing more to watch."""
         runner, log = self._runner, self._log
@@ -286,22 +317,8 @@ class SenderSession:
         if rates:
             self._silent = 0
             self.last_rate = rates[-1]
-            if rates[-1] < self.cfg.muxrate_bps * (1 - UNSTABLE_TOLERANCE):
-                self._rate_bad = True
-                self._event(
-                    "ZL-SND-016", "warn", f"CH{self.cfg.ch} unstable: {self._of_target(rates[-1])}"
-                )
-            elif rates[-1] < self.cfg.muxrate_bps * (1 - SLOW_TOLERANCE):
-                self._rate_bad = True
-                self._event(
-                    "ZL-SND-017", "warn", f"CH{self.cfg.ch} slow: {self._of_target(rates[-1])}"
-                )
-            elif self._rate_bad:
-                # 2026-11-27 R20261127-011120: one slow second stayed on the Problems board
-                # and the report said "open at the end"; nothing said it was over (02 8)
-                self._rate_bad = False
-                self._event("ZL-INFO", "info", f"CH{self.cfg.ch} rate right again: "
-                            f"{_mbps(rates[-1])}", clears=["ZL-SND-016", "ZL-SND-017"])  # fmt: skip
+            for rate in rates:
+                self._judge_rate(rate)
         else:
             self._silent += 1
             if self._silent >= 2:  # the rate report comes once a second

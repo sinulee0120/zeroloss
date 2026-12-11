@@ -59,3 +59,41 @@ def test_a_connected_card_on_this_pc_says_its_wifi() -> None:
     w = links[0].wifi
     assert w is not None and w.channel and w.rssi_dbm is not None and -100 < w.rssi_dbm < 0
     assert w.bssid and len(w.bssid) == 17 and w.band in ("2.4GHz", "5GHz", "6GHz", None)
+
+
+def test_a_missed_read_is_not_a_wifi_change() -> None:
+    """2026-12-03: the Controller PC's Wi-Fi raised NET-016 "channel None -> 36" six times;
+    a value one reading lacks is unknown, not a change. A real move still counts."""
+    from core.blocks.link_monitor import Link, LinkWatch
+
+    def link(channel: int | None, bssid: str | None = "02:00:00:00:00:01") -> Link:
+        return Link(nic="Wi-Fi", ip="192.168.0.10", up=True, link_mbps=None, duplex=None,
+                    carrier_changes=None, wireless=True,
+                    wifi=Wifi(bssid=bssid, band="5GHz", channel=channel))  # fmt: skip
+
+    watch = LinkWatch()
+    assert watch.update([link(36)]) == []
+    assert watch.update([link(None)]) == []  # the channel read missed
+    assert watch.update([link(36)]) == []  # and came back: nothing changed
+    assert watch.update([link(36, bssid=None)]) == []
+    assert [c.kind for c in watch.update([link(149)])] == ["wifi"]
+    assert [c.kind for c in watch.update([link(149, "02:00:00:00:00:02")])] == ["roam"]
+
+
+def test_a_wifi_change_says_only_what_changed() -> None:
+    """2026-12-04: "Wi-Fi Wi-Fi changed: channel 36 -> 1, None -> None MHz, 5GHz -> 2.4GHz"."""
+    from core.blocks.link_monitor import Change, Link
+    from core.node import link_event
+
+    def link(channel: int, band: str) -> Link:
+        return Link(nic="Wi-Fi", ip=None, up=True, link_mbps=None, duplex=None,
+                    carrier_changes=None, wireless=True,
+                    wifi=Wifi(bssid="02:00:00:00:00:01", band=band, channel=channel))  # fmt: skip
+
+    ev = link_event(Change("Wi-Fi", "wifi", link(36, "5GHz"), link(1, "2.4GHz")))
+    assert ev.text == "Wi-Fi changed: channel 36 -> 1, band 5GHz -> 2.4GHz"
+    b = link(36, "5GHz")
+    b = Link(**{**b.__dict__, "nic": "wlp4s0"})
+    ev = link_event(Change("wlp4s0", "wifi", b, Link(**{**b.__dict__, "wifi": Wifi(
+        bssid="02:00:00:00:00:01", band="5GHz", channel=149)})))  # fmt: skip
+    assert ev.text == "wlp4s0 Wi-Fi changed: channel 36 -> 149"

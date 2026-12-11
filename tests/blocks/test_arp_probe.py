@@ -49,7 +49,10 @@ def test_not_checked_is_never_no_conflict(tmp_path: Path) -> None:
     assert not r.checked and "no network card" in str(r.why)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root may open packet sockets")
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="Linux, not root: root may open packet sockets",
+)
 def test_without_the_right_it_says_why() -> None:
     import subprocess
 

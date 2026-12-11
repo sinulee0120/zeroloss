@@ -173,6 +173,141 @@ def test_periodic_clean_playback_trouble_is_the_receiver() -> None:
     assert "R-10" not in rules(r2)
 
 
+def test_one_player_outage_in_a_row_is_not_periodic() -> None:
+    """R20261205-102044: Agent Desktop killed, 7 seconds in a row with no player were
+    "every 1 s (7 times)". Seconds in a row are one episode; R-08 still names them."""
+    lines = secs({}, n=600, pb="ok")
+    for e in range(257, 264):
+        lines[e] = {**lines[e], "pb": "none"}
+    r = analyze({"summaries": {}, "events": [], "seconds": {"rx|1": lines},
+                 "offsets": {"rx|1": 0.0}})  # fmt: skip
+    assert "R-08" in rules(r) and "R-10" not in rules(r)
+
+
+def stall_seconds(silent: range, lost_at: int, lost: int, n: int = 600) -> list[dict[str, Any]]:
+    rows = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "rssi": -29} for e in range(n)]
+    for e in silent:
+        rows[e] = {**rows[e], "rx": 0}
+    rows[lost_at] = {**rows[lost_at], "lost": lost}
+    return rows
+
+
+def test_one_wifi_receiver_stalls_while_the_others_get_everything() -> None:
+    """R-27 (R20261205-102044): tablet-1 got nothing for 8 s on the Wi-Fi, then lost
+    28,825; the others were on other channels, so no rule named it at all."""
+    wifi = {"tab1": [cell(wifi={"rssi_dbm_min": -29})], "tab2": [cell(wifi={"rssi_dbm_min": -30})]}
+    fine = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "rssi": -30} for e in range(600)]
+    offsets = {"tab1|3": 32.0, "tab2|1": 32.4, "pc|2": 31.8}
+    seconds: dict[str, list[dict[str, Any]]] = {
+        "tab1|3": stall_seconds(range(308, 316), 317, 28825), "tab2|1": fine,
+        "pc|2": [{**x, "rssi": None} for x in fine]}  # fmt: skip
+    data = {"summaries": wifi, "events": [], "offsets": offsets, "seconds": seconds}
+    r = analyze(data)
+    f = next(x for x in r["findings"] if x["rule"] == "R-27")
+    assert f["devices"] == ["tab1"] and "8 s with no packet at all" in f["text"]
+    assert "lost 8.7 s of its stream at once at 340 s" in f["text"]
+    assert "pc, tab2 got every packet" in f["text"] and "28,825" in f["text"]
+    assert "R-24" not in rules(r)  # no receiver on its channel
+    short = {**seconds, "tab1|3": stall_seconds(range(314, 316), 317, 900)}
+    assert "R-27" not in rules(analyze({**data, "seconds": short}))  # 2 s: not a stall
+    both = {**seconds, "tab2|1": stall_seconds(range(308, 316), 317, 28000)}
+    together = analyze({**data, "seconds": both})
+    assert "R-05" in rules(together)
+    f = next(x for x in together["findings"] if x["rule"] == "R-27")
+    assert "stalled at the same time" in f["text"] and f["devices"] == ["tab1", "tab2"]
+    # 2026-12-05 review: overlapping, but begun 5 s apart: not R-05, and it was no rule
+    later = {**seconds, "tab2|1": stall_seconds(range(313, 320), 321, 26000)}
+    r2 = analyze({**data, "seconds": later})
+    assert "R-05" not in rules(r2)
+    f = next(x for x in r2["findings"] if x["rule"] == "R-27")
+    assert "stalled at the same time" in f["text"] and f["devices"] == ["tab1", "tab2"]
+    lossy = {**seconds, "pc|2": [{**x, "lost": 5 if x["e"] == 312 else 0} for x in fine]}
+    assert "R-27" not in rules(analyze({**data, "seconds": lossy}))  # the PC lost too
+    gone = stall_seconds(range(308, 316), 317, 28825)
+    for e in range(308, 316):
+        gone[e] = {**gone[e], "rssi": None}  # off the Wi-Fi: not this
+    assert "R-27" not in rules(analyze({**data, "seconds": {**seconds, "tab1|3": gone}}))
+
+
+def test_a_short_stall_in_thin_seconds_is_not_a_beacon_hold() -> None:
+    """R20261205-113841 tablet-2: 425 and 1,042 packets (of ~3,300) in two seconds, then
+    5,187 lost (1.6 s of the stream). R-26 called it "held 75 ms, power save"; a hold of
+    at most 2.5 beacons cannot lose that much. It is a stall: R-27."""
+    rows = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "rssi": -24, "dlo": 40.0,
+             "dhi": 54.0} for e in range(600)]  # fmt: skip
+    rows[300] = {**rows[300], "rx": 425}
+    rows[301] = {**rows[301], "rx": 1042, "dhi": 113.8}
+    rows[302] = {**rows[302], "lost": 5187}
+    fine = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "rssi": -30} for e in range(600)]
+    wifi = {"tab2": [cell(wifi={"rssi_dbm_min": -24})], "tab1": [cell(wifi={"rssi_dbm_min": -29})]}
+    r = analyze({"summaries": wifi, "events": [], "offsets": {"tab2|1": 0.0, "tab1|3": 0.3},
+                 "seconds": {"tab2|1": rows, "tab1|3": fine}})  # fmt: skip
+    assert "R-26" not in rules(r)
+    f = next(x for x in r["findings"] if x["rule"] == "R-27")
+    assert "lost 1.6 s of its stream at once at 300 s (5,187 packets)" in f["text"]
+
+
+def test_short_runs_lost_by_one_wifi_receiver_alone_are_its_own_link() -> None:
+    """R-28 (R20261205-231659): t460-rx lost 972 packets in 9 seconds, runs of 14 to 438
+    at once, on the same router and channel as two tablets that got everything: 9 red
+    cells and no candidate (R-22 is one at a time, R-27 a second or more, R-24 needs a
+    receiver on its channel)."""
+    rows: list[dict[str, Any]] = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "mb": 0, "hd": 0,
+                                   "rssi": -33}
+                                  for e in range(600)]  # fmt: skip
+    for e, lost, run in ((100, 246, 91), (400, 14, 14), (500, 438, 60)):
+        rows[e] = {**rows[e], "lost": lost, "mb": run}
+    fine = [{"type": "s", "e": e, "rx": 3300, "lost": 0, "rssi": -25} for e in range(600)]
+    wifi = {"pc": [cell(wifi={"rssi_dbm_min": -33})], "tab1": [cell(wifi={"rssi_dbm_min": -25})]}
+    seconds: dict[str, list[dict[str, Any]]] = {"pc|2": rows, "tab1|3": fine}
+    data: dict[str, Any] = {"summaries": wifi, "events": [], "seconds": seconds,
+                            "offsets": {"pc|2": 32.0, "tab1|3": 32.5}}  # fmt: skip
+    r = analyze(data)
+    f = next(x for x in r["findings"] if x["rule"] == "R-28")
+    assert f["devices"] == ["pc"] and f["at_s"] == 132.0
+    assert "lost 698 packets in 3 second(s), in runs of 14~91 at once" in f["text"]
+    assert "tab1 got every packet then" in f["text"] and "-33 dBm" in f["text"]
+    assert "R-22" not in rules(r) and "R-27" not in rules(r)
+    single = [{**x, "mb": min(1, x["mb"]), "lost": min(1, x["lost"])} for x in rows]
+    assert "R-28" not in rules(analyze({**data, "seconds": {**seconds, "pc|2": single}}))
+    own = [{**x, "hd": x["lost"]} for x in rows]  # it dropped them itself
+    assert "R-28" not in rules(analyze({**data, "seconds": {**seconds, "pc|2": own}}))
+    both = [{**x, "lost": 3 if x["e"] == 100 else 0} for x in fine]  # the tablet lost then too
+    f = next(x for x in analyze({**data, "seconds": {"pc|2": rows, "tab1|3": both}})["findings"]
+             if x["rule"] == "R-28")  # fmt: skip
+    assert "in 2 second(s)" in f["text"]  # that second is a shared path's, not its own
+
+
+def test_playback_trouble_while_the_run_stops_is_the_boundary() -> None:
+    """R20261205-125746 tablet-2: an "audio_gap" 0.7 s after RUNNING -> STOPPING with clean
+    packets was R-08 high; receivers stop first, so the player was ending."""
+    lines = secs({}, n=3601, pb="ok", rx=3300)
+    lines[3600] = {**lines[3600], "pb": "audio_gap"}
+    stop = {"code": "ZL-INFO", "device": "", "run_s": 3633.9, "text": "run: RUNNING -> STOPPING"}
+    data = {"summaries": {}, "seconds": {"rx|1": lines}, "offsets": {"rx|1": 34.6}}
+    assert "R-08" not in rules(analyze({**data, "events": [stop]}))
+    assert "R-08" in rules(analyze({**data, "events": []}))  # no stop: it counts
+
+
+def test_stalls_on_two_receivers_one_after_the_other_are_one_trouble() -> None:
+    """R20261205-125746: tablet-1 stalled 1898-1910 s, tablet-2 1913-1920 s."""
+    wifi = {d: [cell(wifi={"rssi_dbm_min": -29})] for d in ("tab1", "tab2")}
+    seconds: dict[str, list[dict[str, Any]]] = {
+        "tab1|3": stall_seconds(range(1866, 1877), 1878, 40604, n=2000),
+        "tab2|1": stall_seconds(range(1879, 1885), 1886, 24067, n=2000),
+        "pc|2": [{"type": "s", "e": e, "rx": 3300, "lost": 0} for e in range(2000)],
+    }
+    offsets = {"tab1|3": 32.5, "tab2|1": 34.61, "pc|2": 33.6}
+    r = analyze({"summaries": wifi, "events": [], "seconds": seconds, "offsets": offsets})
+    f = next(x for x in r["findings"] if x["rule"] == "R-27")
+    assert f["devices"] == ["tab1", "tab2"] and "2 such stalls" in f["text"]
+    assert "tab1 and tab2 stalled one after the other" in f["text"]
+    apart = {**seconds, "tab2|1": stall_seconds(range(1479, 1485), 1486, 24067, n=2000)}
+    r2 = analyze({"summaries": wifi, "events": [], "seconds": apart, "offsets": offsets})
+    f2 = next(x for x in r2["findings"] if x["rule"] == "R-27")
+    assert "one after the other" not in f2["text"]
+
+
 def test_loss_after_a_link_or_wifi_change() -> None:
     seconds, offsets = {"rx|1": secs({300: 5})}, {"rx|1": 0.0}
     link = analyze({"summaries": {}, "events": [event("ZL-NET-013", "rx", 290.0)],
@@ -246,9 +381,7 @@ def test_single_packets_lost_over_the_air_are_named_from_the_boxes_alone() -> No
         assert "R-22" not in rules(r2)
     moved = {**still, "jitter": {**still["jitter"], "pdv_window_ms": 16.7}}
     r2 = analyze({"summaries": {"rx": [moved]}, "events": [], "seconds": None, "offsets": {}})
-    assert (
-        "delay jump of 17~17 ms" in next(x for x in r2["findings"] if x["rule"] == "R-22")["text"]
-    )
+    assert "delay jump of 17 ms" in next(x for x in r2["findings"] if x["rule"] == "R-22")["text"]
     wired = [{**box(4, 1, 20.0), "wifi": None}]
     assert "R-22" not in rules(analyze({"summaries": {"rx": wired}, "events": [],
                                         "seconds": None, "offsets": {}}))  # fmt: skip
@@ -274,6 +407,12 @@ def test_wifi_that_held_the_packets_then_released_them() -> None:
                   "offsets": {"rx|1": 0.0}})  # fmt: skip
     f2 = {f["rule"]: f for f in r2["findings"]}["R-23"]
     assert f2["category"] == "Receiver Wi-Fi card" and "dropped 39 packets itself" in f2["text"]
+    stalled = [dict(x) for x in rows]  # 2026-12-04: the socket got everything; only the
+    for e in (50, 51, 52):  # card's counter stood still -- no hold
+        stalled[e] |= {"rx": 3300, "nd": 0}
+    r3 = analyze({"summaries": summaries, "events": [], "seconds": {"rx|1": stalled},
+                  "offsets": {"rx|1": 0.0}})  # fmt: skip
+    assert "R-23" not in {f["rule"] for f in r3["findings"]}
     rows[51] |= {"nd": 0}
     rows[53] |= {"hd": 0}  # a burst with no drops of its own: nothing to explain
     r = analyze({"summaries": summaries, "events": [], "seconds": {"rx|1": rows},
@@ -450,3 +589,159 @@ def test_more_wireless_receivers_lost_where_fewer_did_not_is_r11() -> None:
         assert "R-11" not in rules(got) and missing(got)["R-11"].startswith("no earlier run")
     calm = {**summaries, "tab-1": [cell(0, wifi=wifi)], "tab-3": [cell(0, wifi=wifi)]}
     assert "R-11" not in rules(analyze({**data, "summaries": calm}))  # no loss now
+
+
+def test_duplicates_on_a_primed_run_are_not_blamed_on_m2u() -> None:
+    """2026-12-03 (R20261203-203518): R-16 said "the router may send both the multicast and
+    its M2U copy" on a primed unicast run, where neither exists."""
+    dup = {"tab": [cell(0, loss={"duplicates": 32})]}
+    igmp = next(f for f in analyze({"summaries": dup, "multicast_path": "igmp"})["findings"]
+                if f["rule"] == "R-16")  # fmt: skip
+    assert "M2U" in igmp["text"] and igmp["confidence"] == "medium"
+    primed = next(f for f in analyze({"summaries": dup, "multicast_path": "primed"})["findings"]
+                  if f["rule"] == "R-16")  # fmt: skip
+    assert primed["text"].startswith("32 duplicate packets arrived on a unicast flow")
+    assert "M2U copy" not in primed["text"] and primed["confidence"] == "low"
+
+
+def test_one_rare_hold_right_before_the_only_loss_is_r26_low() -> None:
+    """2026-12-03 (R20261203-203518): tablet-1's only loss second (2 packets) came right
+    after its only hold after the warm-up (230 ms); no cause was named."""
+
+    def tab(holds: dict[int, float], lost_at: dict[int, int]) -> list[Any]:
+        rows = secs(lost_at, n=600, dlo=-90.0)
+        for r in rows:
+            r["dhi"] = -90.0 + holds.get(r["e"], 12.0)
+        return rows
+
+    wifi = {"rssi_dbm_min": -30, "channel": 153}
+    data = {"summaries": {"tab": [cell(2, wifi=wifi)]}, "events": [],
+            "offsets": {"tab|1": 0.0}, "multicast_path": "primed"}  # fmt: skip
+    start = {76: 78.0, 77: 78.0, 78: 78.0, 79: 78.0}  # holds in a row: one episode
+    one = analyze({**data, "seconds": {"tab|1": tab({**start, 383: 230.0}, {384: 2})}})
+    f = next(x for x in one["findings"] if x["rule"] == "R-26")
+    assert f["confidence"] == "low" and "tab 1 of 1" in f["text"]
+    often = {**start, 383: 230.0, **{e: 90.0 for e in (100, 200, 300, 450, 500)}}
+    busy = analyze({**data, "seconds": {"tab|1": tab(often, {384: 2})}})
+    assert "R-26" not in rules(busy)  # holds are common there: one is no evidence
+
+
+def test_a_card_not_in_the_test_explains_no_loss() -> None:
+    """2026-12-04 (R20261204-181557): the T460's home Wi-Fi card, not in the test, went down
+    and up ~40 times, noted as info; R-19 still said "high: loss began after a link loss"
+    for three single Wi-Fi losses on the test card."""
+    seconds, offsets = {"rx|1": secs({300: 1})}, {"rx|1": 0.0}
+
+    def found(level: str) -> set[str]:
+        evs = [{**event("ZL-NET-015", "rx", 290.0), "level": level},
+               {**event("ZL-NET-016", "rx", 299.0), "level": level}]  # fmt: skip
+        return set(rules(analyze({"summaries": {}, "events": evs, "seconds": seconds,
+                                  "offsets": offsets})))  # fmt: skip
+
+    assert not {"R-19", "R-20"} & found("info")
+    assert {"R-19", "R-20"} <= found("warn")
+
+
+def test_r01_names_who_missed_the_stream_when_others_got_it() -> None:
+    """2026-12-04 (R20261204-193702): the wired PC got everything, the Wi-Fi tablets nothing;
+    R-01 said "No receiver got the test stream"."""
+    got = cell()
+    got["loss"] = {**got.get("loss", {}), "received": 997355}
+    none = [event("ZL-NET-003", "tab1", 50.0), event("ZL-NET-003", "tab2", 50.0)]
+    r = analyze({"summaries": {"pc": [got]}, "events": none})
+    f = next(x for x in r["findings"] if x["rule"] == "R-01")
+    assert f["text"].startswith("tab1, tab2 got no stream while pc did")
+    # 2026-12-10 (R20261210-205154): a tablet on no Wi-Fi at all is not the router's
+    off = {**event("ZL-TAB-005", "tab1", 0.0),
+           "text": "tab1: not connected to any Wi-Fi, so it will get no video."}  # fmt: skip
+    r = analyze({"summaries": {"pc": [got]}, "events": [off, *none]})
+    f = next(x for x in r["findings"] if x["rule"] == "R-01")
+    assert f["text"].startswith("tab2 got no stream while pc did") and f["devices"] == ["tab2"]
+    r = analyze({"summaries": {"pc": [got]}, "events": [off, none[0]]})
+    assert "R-01" not in rules(r)
+    alone = analyze({"summaries": {}, "events": [event("ZL-NET-003", "rx", 5.0)]})
+    assert next(x for x in alone["findings"] if x["rule"] == "R-01")["text"].startswith(
+        "No receiver got the test stream"
+    )
+
+
+def test_a_loss_after_seconds_with_no_packets_is_not_power_save() -> None:
+    """2026-12-04 (R20261204-223004): tablet-2 got nothing for 5 s, then lost 18,578; the
+    seconds with no packets carry no delay, so R-26 saw only the 83 ms rise in the second
+    the stall ended and named it a beacon hold."""
+
+    def tab(stall: range) -> list[Any]:
+        rows = secs({216: 18578}, n=600, dlo=-58.0)
+        for r in rows:
+            r["dhi"] = -58.0 + (82.6 if r["e"] == 215 else 12.0)
+            if r["e"] in stall:
+                r["rx"] = 0
+                del r["dlo"], r["dhi"]
+        return rows
+
+    wifi = {"rssi_dbm_min": -25, "channel": 153}
+    data = {"summaries": {"tab": [cell(2, wifi=wifi)]}, "events": [],
+            "offsets": {"tab|1": 0.0}, "multicast_path": "primed"}  # fmt: skip
+    assert "R-26" in rules(analyze({**data, "seconds": {"tab|1": tab(range(0))}}))
+    assert "R-26" not in rules(analyze({**data, "seconds": {"tab|1": tab(range(210, 215))}}))
+
+
+def test_frozen_seconds_with_no_packets_are_not_clean_packets() -> None:
+    """2026-12-04 (R20261204-230451): both tablets got nothing for 10-25 s; the gap's loss
+    is counted only when it ends, so its frozen seconds looked "packets clean" and R-08
+    (high, the receiver side) blamed the players for the router's outage."""
+    rows = secs({322: 33223}, n=400)
+    for r in rows:
+        if 311 <= r["e"] <= 320:
+            r["rx"], r["pb"] = 0, "freeze"
+    data = {"summaries": {"tab": [cell(2)]}, "events": [], "offsets": {"tab|1": 0.0}}
+    assert "R-08" not in rules(analyze({**data, "seconds": {"tab|1": rows}}))
+    rows[100]["pb"] = "freeze"  # a freeze with packets coming and none lost: still R-08
+    assert "R-08" in rules(analyze({**data, "seconds": {"tab|1": rows}}))
+
+
+def test_a_player_still_frozen_after_an_outage_is_not_the_receivers() -> None:
+    """2026-12-04 (R20261204-230451 tablet-2): after a 25 s outage the player stayed
+    frozen and restarted 4 s after the packets came back; that tail of the outage was
+    R-08 (high, the receiver side). The whole run of trouble counts, not just ±2 s."""
+    rows = secs({336: 84338}, n=400)
+    for r in rows:
+        if 310 <= r["e"] <= 334:
+            r["rx"], r["pb"] = 0, "freeze"
+        elif 335 <= r["e"] <= 339:
+            r["pb"] = "restart" if r["e"] == 339 else "freeze"
+    data = {"summaries": {"tab": [cell(2)]}, "events": [], "offsets": {"tab|1": 0.0}}
+    assert "R-08" not in rules(analyze({**data, "seconds": {"tab|1": rows}}))
+    rows[100]["pb"] = "freeze"  # trouble that began with clean packets: still R-08
+    assert "R-08" in rules(analyze({**data, "seconds": {"tab|1": rows}}))
+
+
+def test_one_loss_inside_a_long_player_outage_does_not_hide_it() -> None:
+    """2026-12-04 (R20261204-232451): Agent Desktop was killed, so the PC player was gone
+    for 411 s; one packet lost in that time must not make all of it "not clean"."""
+    rows = secs({290: 1}, n=400)
+    rows[98]["cc"] = 3  # a CC error 2 s before it began
+    for r in rows:
+        if 100 <= r["e"] <= 399:
+            r["pb"] = "none"
+    data = {"summaries": {"pc": [cell(2)]}, "events": [], "offsets": {"pc|2": 0.0}}
+    assert "R-08" in rules(analyze({**data, "seconds": {"pc|2": rows}}))
+
+
+def test_two_tablets_silent_in_the_same_second_are_together() -> None:
+    """2026-12-05 (R20261205-041321): both tablets got nothing from 2497 s, one for 3 s
+    and one for 14 s. A gap's loss is counted when packets come back, so the losses
+    stood at 2501 and 2511 and R-05 did not see them together; an outage's loss starts
+    where it began. A freeze 3 s after the 14 s outage is its tail, not R-08."""
+    a, b = secs({2501: 8760}, n=2600, rx=3320), secs({2511: 47127}, n=2600, rx=3320)
+    a[2498]["rx"], a[2499]["rx"], a[2500]["rx"] = 685, 0, 558
+    b[2510]["rx"] = 634
+    for r in b[2497:2510]:
+        r["rx"] = 0
+    b[2514]["pb"] = "freeze"
+    got = losses({"t1|3": a, "t2|1": b}, {"t1|3": 0.0, "t2|1": 0.0})
+    assert sorted((x.device, x.start_s) for x in got) == [("t1", 2498.0), ("t2", 2497.0)]
+    data = {"summaries": {"t1": [cell(2)], "t2": [cell(2)]}, "events": [],
+            "offsets": {"t1|3": 0.0, "t2|1": 0.0}, "seconds": {"t1|3": a, "t2|1": b}}  # fmt: skip
+    got_rules = rules(analyze(data))
+    assert "R-05" in got_rules and "R-08" not in got_rules

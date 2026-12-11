@@ -32,11 +32,16 @@ class FakeBus:
         return self.locked
 
 
-def test_held_only_while_playing_and_lock_is_told_and_cleared() -> None:
+def test_held_while_the_desktop_runs_and_lock_is_told_and_cleared() -> None:
+    """2026-12-05 user: the PC locked overnight between tests — held from the start now."""
     bus, playing, told = FakeBus(), {"on": False}, []
     g = ScreenGuard(bus, lambda: playing["on"], lambda *a: told.append(a))
     g.check()
-    assert bus.held == set() and told == []
+    assert len(bus.held) == 1 and told == []  # no test yet: held already
+    bus.locked = True
+    g.check()
+    assert told == []  # a lock with no player is not a test's problem
+    bus.locked = False
     playing["on"] = True
     g.check()
     g.check()
@@ -50,11 +55,25 @@ def test_held_only_while_playing_and_lock_is_told_and_cleared() -> None:
     assert told[-1] == ("ZL-INFO", "info", "Screen is back", ["ZL-RCV-006"])
     playing["on"] = False
     g.check()
-    assert bus.held == set()
-    playing["on"] = True
-    g.check()
+    assert len(bus.held) == 1  # the test ended: still held
     g.release()
     assert bus.held == set()
+
+
+def test_windows_keeps_the_display_on_while_the_desktop_runs() -> None:
+    from core.blocks.screen_on import ES_CONTINUOUS, ES_DISPLAY_REQUIRED, WinScreen
+
+    calls: list[int] = []
+
+    def set_state(flags: int) -> int:
+        calls.append(flags)
+        return 1
+
+    w = WinScreen(set_state)
+    w.check()
+    w.check()
+    w.release()
+    assert calls == [ES_CONTINUOUS | ES_DISPLAY_REQUIRED, ES_CONTINUOUS]
 
 
 def test_no_screen_saver_no_calls() -> None:
@@ -112,6 +131,17 @@ def test_an_error_reply_is_not_locked() -> None:
     assert answer(Reply("reply", [False]), "error") is False
     assert answer(Reply("reply", [True]), "error") is True
     assert answer(Reply("reply", []), "error") is None
+
+
+def test_an_inhibit_error_is_no_cookie_and_no_crash() -> None:
+    """2026-12-05 review: an error reply to Inhibit carries its text; ``int()`` of it raised
+    in every check, so the lock warning never ran."""
+    from agent.desktop.screen_guard import cookie
+
+    assert cookie(Reply("error", ["org.freedesktop.DBus.Error.AccessDenied"]), "error") is None
+    assert cookie(Reply("reply", ["not a number"]), "error") is None
+    assert cookie(Reply("reply", [7]), "error") == 7
+    assert cookie(Reply("reply", []), "error") is None
 
 
 def test_the_real_session_bus_does_not_say_locked() -> None:

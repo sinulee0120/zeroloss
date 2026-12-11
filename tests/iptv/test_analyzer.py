@@ -329,3 +329,26 @@ def test_a_duplicated_datagram_is_no_cc_error() -> None:
     _, recs = run(dup, 20)
     assert total(recs, "dup") == 1
     assert total(recs, "cc") == total(recs, "p1") == total(recs, "lost") == 0
+
+
+def test_a_reordered_datagram_is_no_cc_error() -> None:
+    """2026-12-05 (20 GAP-233): every second with a datagram the router swapped with its
+    neighbour had CC/P1 errors and no loss (34 seconds in five runs, a yellow cell and an
+    evidence capture each): TS was fed in arrival order. Reordering put right inside the
+    1,000 ms window is no error (05 2.1), so TS gets the datagrams in RTP order."""
+    items = datagrams(20)
+    i = 3000  # well after the warm-up
+    (a, da, ta), (b, db, tb) = items[i], items[i + 1]
+    swapped = [*items[:i], (b, db, ta), (a, da, tb), *items[i + 2 :]]
+    late = [*items[:i], *items[i + 1 : i + 40], (a, da, items[i + 40][2]), *items[i + 40 :]]
+    for order in (swapped, late):
+        _, recs = run(order, 20)
+        assert total(recs, "reo") == 1
+        assert total(recs, "cc") == total(recs, "p1") == total(recs, "lost") == 0
+
+
+def test_a_lost_datagram_is_still_a_cc_error() -> None:
+    """In RTP order after the window, a datagram that never came is a jump in CC."""
+    _, recs = run(datagrams(20), 20, drop={5000})
+    assert total(recs, "lost") == 1
+    assert total(recs, "cc") >= 1 and total(recs, "p1") == total(recs, "cc")

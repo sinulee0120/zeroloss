@@ -352,6 +352,12 @@ def test_wifi_standard_and_a_width_only_when_the_rate_says_it() -> None:
     assert width_from_rate("11ax", 287) is None  # 2x20 or 1x40: not known
     assert width_from_rate("11ax", 864) is None  # below a top rate: not known
     assert width_from_rate("11ac", 867) == 80
+    # 11be at MCS 13 (R20261205-165529: 1441 and 720 Mbps had no width)
+    assert width_from_rate("11be", 1441) == 80  # EHT 2x2
+    assert width_from_rate("11be", 720) == 80  # EHT 1x1
+    assert width_from_rate("11be", 1201) == 80  # at the 11ax top rate
+    assert width_from_rate("11be", 344) is None  # 2x20 or 1x40
+    assert width_from_rate("11ax", 1441) is None  # no 4096-QAM before 11be
     assert width_from_rate(None, 1201) is None
 
 
@@ -474,3 +480,27 @@ def test_a_tablet_on_usb_that_adb_does_not_list_is_counted(tmp_path: Path) -> No
     iface("1-3:1.0", "08", "06", "50")  # a USB stick
     assert usb_adb_devices(tmp_path) == 2
     assert usb_adb_devices(tmp_path / "none") == 0
+
+
+def test_a_log_slice_is_taken_by_the_tablets_own_clock(tmp_path: Path) -> None:
+    """GAP-222: the evidence keeps the tablet's Wi-Fi and power lines of the last 5 min,
+    from the tablet's clock (tablet-1 is 130 days off), matched on the tablet."""
+
+    class Clocked(FakeAdb):
+        def __call__(self, argv: Sequence[str], timeout: float) -> tuple[int, str]:
+            cmd = " ".join(argv[1:])
+            if cmd.endswith("date '+%Y-%m-%d %H:%M:%S'"):
+                self.calls.append(cmd)
+                return 0, "2026-07-28 22:04:13\n"
+            if " logcat " in cmd:
+                self.calls.append(cmd)
+                return 0, "07-28 22:03:59.100 1 2 D WifiClientModeImpl[14768:wlan0]: rx\n"
+            return super().__call__(argv, timeout)
+
+    fake = Clocked(0, "")
+    out = tmp_path / "R1_ev_e000123_ch1.txt"
+    Tablets(Adb(lambda: "adb", fake), tmp_path / "x.apk").log_slice("A1", out)
+    cmd = fake.calls[-1]
+    assert "-T '07-28 21:59:13.000'" in cmd and "-e 'L2ConnectedState screen=|" in cmd
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("# tablet clock 2026-07-28 22:04:13") and "WifiClientModeImpl" in text

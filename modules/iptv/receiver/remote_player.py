@@ -34,7 +34,7 @@ def job_config(cfg: PlayerConfig) -> dict[str, Any]:
 
 class RemotePlayer:
     def __init__(self, cfg: PlayerConfig, job_id: str, jobs: DesktopJobs,
-                 on_event: Callable[[str, str, str], None],
+                 on_event: Callable[..., None],
                  clock: Callable[[], float] = time.monotonic) -> None:  # fmt: skip
         self.cfg = cfg
         self.job_id = job_id
@@ -45,6 +45,7 @@ class RemotePlayer:
         self.lowered = False
         self._frozen = False
         self._was_running = False  # the Desktop reported the player running at least once
+        self._told = False  # RCV-020 is open: told once, cleared when the player is back
         self._last_pb = "none"  # a second without a report repeats the last one
         self._flowing: bool | None = None
 
@@ -82,9 +83,19 @@ class RemotePlayer:
         s = self._jobs.state(self.job_id)
         if s is None or s.state not in ("STARTING", "RUNNING"):  # Desktop gone or no player
             if self._was_running:
-                self._was_running = False
-                self._event("ZL-RCV-020", "error", "Agent Desktop stopped reporting the player")
+                self._was_running, self._told = False, True
+                # 2026-12-04 (R20261204-232451: Desktop killed mid-run) said a person must
+                # start it; since GAP-224 its watcher starts it again in about 5 s, only a
+                # tray Quit (or 5 deaths in 10 min) leaves it closed (2026-12-05 review)
+                why = ("Agent Desktop stopped reporting the player" if self._jobs.connected
+                       else "Agent Desktop is not running: the player is gone until it "
+                       "starts again (by itself after a crash, by hand after Quit)")  # fmt: skip
+                self._event("ZL-RCV-020", "error", why)
             return self._stalled()
+        if s.state == "RUNNING" and self._told:
+            self._told = False
+            self._event("ZL-INFO", "info", "Agent Desktop plays again",
+                        {"clears": ["ZL-RCV-020"]})  # fmt: skip
         self._was_running = self._was_running or s.state == "RUNNING"
         if not seconds:  # a late report: the same as the last second, counts not measured
             return PlaySecond(self._last_pb)
