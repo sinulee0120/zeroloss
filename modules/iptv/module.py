@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from core.blocks.spare_wifi import SpareWifi, spare_cards
 from core.blocks.tablets import TabletError
 from core.blocks.unicode_path import find_file
 from core.events.bus import Event
@@ -82,6 +83,7 @@ class IptvModule:
         self.preparer: Preparer | None = None
         self.listener = Listener()  # F17 step 5 multicast test
         self.perf: PerfCheck | None = None  # F17 step 4 PC speed (RCV-015)
+        self.spare: SpareWifi | None = None  # the sender's spare Wi-Fi, down while it sends
 
     # ---------------------------------------------------------------- contract
 
@@ -114,6 +116,10 @@ class IptvModule:
         node.api.command(f"{PREFIX}/receiver/probe/result", self.receiver_probe_result)
         node.module_data["iptv"] = self.status
         node.summary_sources.append(self._take_summaries)
+        # GAP-253: Wi-Fi a crash left down comes back
+        self.spare = SpareWifi(Path(node.data_dir) / "spare-wifi.json")
+        threading.Thread(target=self._spare_back, name="iptv-spare-wifi-back",
+                         daemon=True).start()  # fmt: skip
         # a crash or power loss during a tablet test: put back what it had paused (TAB-018)
         tablets = getattr(node, "tablets", None)
         if tablets is not None:
@@ -136,26 +142,42 @@ class IptvModule:
                 *self.receivers.values(),  # receivers close first (stop order)
                 *self.senders.values(),
             ]
+            # 2026-12-11 review: one stop that failed ended this, and the sender's flows
+            # (stopped last) went on sending; every one is stopped, the first failure after
+            failed: Exception | None = None
             for t in self.tablet_rx.values():  # tablets are receivers too: first
-                if t.state == "RUNNING":
-                    t.stop()
+                try:
+                    if t.state == "RUNNING":
+                        t.stop()
+                except Exception as e:
+                    failed = failed or e
                 self._keep_summaries(t)
             self.tablet_rx.clear()
             for session in order:
-                if session.flow.state in ACTIVE:
-                    session.stop()
+                try:
+                    if session.flow.state in ACTIVE:
+                        session.stop()
+                except Exception as e:
+                    failed = failed or e
             for r in self.receivers.values():
                 self._keep_summaries(r)
             self.receivers.clear()
             self.senders.clear()
+            self._spare_back()  # GAP-253: nothing sends now
+            if failed is not None:
+                raise failed
 
     def restore_settings(self) -> list[dict[str, Any]]:
         """Reset All (node /v1/reset): what the tablets had paused for a test is put
         back (TAB-018), also after a crash left it so."""
+        back = [
+            {"what": f"Wi-Fi {nic}", "ok": v == "on", "detail": "back on" if v == "on" else v}
+            for nic, v in self._spare_back().items()
+        ]
         tablets = getattr(self.node, "tablets", None)
         if tablets is None:
-            return []
-        return [*tablets.resume_timer_scans(), *tablets.release_wifi()]  # TAB-018, TAB-019
+            return back  # GAP-253
+        return [*back, *tablets.resume_timer_scans(), *tablets.release_wifi()]  # TAB-018/019
 
     def clean_check(self) -> list[str]:
         """F11 Reset All (02 4 ``/v1/reset``): what is still running after the stop."""
@@ -201,6 +223,9 @@ class IptvModule:
                 PrimedSender(cfg, prime, run_dir, self.node.bus, self.node.procs_dir)
                 if prime else SenderSession(cfg, run_dir, self.node.bus, self.node.procs_dir)
             )  # fmt: skip
+            keep = p.get("spare_wifi_keep")
+            if isinstance(keep, list):  # GAP-253: before the first packet goes out
+                self._spare_off([str(k) for k in keep])
             self._node_starting()
             try:
                 session.start()  # primed: returns at once, sends when the prime comes
@@ -343,11 +368,63 @@ class IptvModule:
         ch = _need(req.params, "ch", int)
         with self._lock:
             gone = [self.senders.pop(k) for k in sorted(self.senders) if k[0] == ch]
+            failed: Exception | None = None
             for session in gone:  # every flow of the channel (primed: two)
-                if session.flow.state in ACTIVE:
-                    session.stop()
+                try:  # one flow that fails to stop leaves no other one sending
+                    if session.flow.state in ACTIVE:
+                        session.stop()
+                except Exception as e:
+                    failed = failed or e
+            if not self.senders:
+                self._spare_back()  # GAP-253: the last channel stopped
             self._node_settle()
+            if failed is not None:
+                raise failed
             return {"ch": ch, "stopped": bool(gone)}
+
+    def _spare_off(self, keep: list[str]) -> None:
+        """GAP-253 (2026-12-12 user: "앱이 끄고 켜게해"): this PC's Wi-Fi that the test does
+        not use goes down while it sends -- a driver that resets holds up all sending."""
+        spare: SpareWifi | None = getattr(self, "spare", None)  # set at attach
+        if spare is None:
+            return
+        links = list(getattr(self.node, "links", None) or [])
+        for nic, done in spare.off(spare_cards(links, keep)).items():
+            if done == "off":
+                self.node.bus.publish(Event(
+                    "ZL-INFO", "info", f"Wi-Fi {nic} turned off while this PC sends (a Wi-Fi "
+                    "driver that resets holds up sending); it comes back on when the sending "
+                    "ends", data={"spare_wifi": nic},
+                ))  # fmt: skip
+            else:
+                self.node.bus.publish(Event(
+                    "ZL-NET-025", "warn", f"Wi-Fi {nic} is on and could not be turned off "
+                    f"({done}). Turning it off during the test is advised (it can hold up "
+                    "sending).", data={"spare_wifi": nic},
+                ))  # fmt: skip
+
+    def _spare_back(self) -> dict[str, str]:
+        spare: SpareWifi | None = getattr(self, "spare", None)  # set at attach
+        if spare is None:
+            return {}
+        back = spare.restore_all()
+        for nic, done in back.items():
+            if done == "on":
+                self.node.bus.publish(Event("ZL-INFO", "info", f"Wi-Fi {nic} back on "
+                                            "(it was off while this PC sent)",
+                                            data={"spare_wifi": nic}))  # fmt: skip
+            else:
+                by_hand = (
+                    f'netsh interface set interface name="{nic}" admin=enabled'
+                    if spare.platform == "win32"
+                    else f"sudo ip link set dev {nic} up"
+                )
+                self.node.bus.publish(Event(
+                    "ZL-NET-024", "warn", f"Wi-Fi {nic} was turned off while this PC sent and "
+                    f"did not come back on ({done}). By hand: {by_hand}",
+                    data={"spare_wifi": nic},
+                ))  # fmt: skip
+        return back
 
     def receiver_start(self, req: Request) -> dict[str, Any]:
         p = req.params
@@ -392,12 +469,14 @@ class IptvModule:
         ch = _need(req.params, "ch", int)
         with self._lock:
             session = self.receivers.pop(ch, None)
-            if session is not None and session.flow.state in ACTIVE:
-                session.stop()
-            if session is not None:
-                self._keep_summaries(session)
+            try:
+                if session is not None and session.flow.state in ACTIVE:
+                    session.stop()
+            finally:  # a failed stop still keeps what it measured and settles the PC
+                if session is not None:
+                    self._keep_summaries(session)
+                self._node_settle()
             startup = session.analyzer.startup.to_dict() if session and session.analyzer else None
-            self._node_settle()
             return {"ch": ch, "stopped": session is not None, "startup": startup}
 
     def tablet_start(self, req: Request) -> dict[str, Any]:
@@ -448,15 +527,34 @@ class IptvModule:
                 on = self.node.tablets.wifi_status(serial).get("ssid")
             except TabletError:
                 return None
+            tried = ""
+            last = self.node.tablets.last_wifi(serial) if not on else None
+            if last:
+                # 2026-12-11 (user "다 해", GAP-242): Android had turned off joining the
+                # saved test network by itself ("Sign-in is required": no internet), so
+                # tablet-1 stayed on none. The network it was held on last time is tapped
+                # once in Settings (its saved password; nothing typed), before the app
+                # plays, so no picture is covered
+                got = self.node.tablets.tap_saved(serial, last)
+                if got.get("joined"):
+                    on = last
+                    self.node.bus.publish(Event(
+                        "ZL-INFO", "info",
+                        f"{device}: was on no Wi-Fi; joined {last} again, the network of its "
+                        "last test (tapped in Settings, Wi-Fi: Android had stopped joining it "
+                        "by itself)", device=device,
+                        data={"module": "iptv", "device": device}))  # fmt: skip
+                else:
+                    tried = f" Tried {last} (its last test's network): {got.get('why')}."
             if not on:
                 # 2026-12-10 (R20261210-205154): tablet-1 was on no Wi-Fi after the router
                 # moved its channel; the start said only "no video after warm-up". The
                 # Controller names a node's event by data.device (else it is the PC's)
                 self.node.bus.publish(Event(
                     "ZL-TAB-005", "warn",
-                    f"{device}: not connected to any Wi-Fi, so it will get no video. No test "
-                    "Wi-Fi is set, so ZeroLoss does not connect it: connect it on the tablet, "
-                    "or set the Test Wi-Fi.", device=device,
+                    f"{device}: not connected to any Wi-Fi, so it will get no video.{tried} "
+                    "No test Wi-Fi is set, so ZeroLoss does not connect it: connect it on "
+                    "the tablet, or set the Test Wi-Fi.", device=device,
                     data={"device": device}))  # fmt: skip
                 return None
             # an open network (the router's TV SSID) is joined again with no password
@@ -508,11 +606,13 @@ class IptvModule:
         device = _need(req.params, "device", str)
         with self._lock:
             t = self.tablet_rx.pop(device, None)
-            if t is not None:
-                if t.state == "RUNNING":
+            try:
+                if t is not None and t.state == "RUNNING":
                     t.stop()
-                self._keep_summaries(t)
-            self._node_settle()
+            finally:  # a failed stop still keeps what it measured and settles the PC
+                if t is not None:
+                    self._keep_summaries(t)
+                self._node_settle()
             return {"device": device, "stopped": t is not None}
 
     def receiver_channel(self, req: Request) -> dict[str, Any]:
@@ -647,9 +747,11 @@ class IptvModule:
     # ---------------------------------------------------------------- status
 
     def status(self) -> dict[str, Any]:
-        """Heartbeat ``module_data.iptv`` (02 5)."""
+        """Heartbeat ``module_data.iptv`` (02 5). Read without the lock (a start may hold
+        it for a tablet's Wi-Fi), from copies: a start or stop changing them meanwhile
+        ended the heartbeat ("dictionary changed size during iteration", 2026-12-11 review)."""
         return {
-            "sender": {"channels": [s.status() for s in self.senders.values()]},
+            "sender": {"channels": [s.status() for s in list(self.senders.values())]},
             "prepare": self.preparer.status() if self.preparer else {"busy": False, "channels": []},
             "receivers": [
                 {
@@ -662,9 +764,9 @@ class IptvModule:
                     "last_1s": r.last_1s,
                     "recent_1s": list(r.recent_1s),
                 }
-                for slot, r in self.receivers.items()
+                for slot, r in list(self.receivers.items())
             ],
-            "tablets": [t.status() for t in self.tablet_rx.values()],
+            "tablets": [t.status() for t in list(self.tablet_rx.values())],
         }
 
     # ---------------------------------------------------------------- helpers

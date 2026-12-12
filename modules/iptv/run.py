@@ -77,6 +77,9 @@ class IptvPlan:
     tablets: dict[str, tuple[str, str]] = field(default_factory=dict)
     tablet_buffer_ms: int = int(DEFAULTS["S-25"])  # S-25 for tablets without their own
     tablet_wifi: dict[str, dict[str, str]] = field(default_factory=dict)  # {ssid, security}
+    # GAP-253: the sender's addresses its Wi-Fi going down must not take (test card, the
+    # Controller's way to it); None = its Wi-Fi is left alone (the Controller's own PC)
+    spare_wifi_keep: tuple[str, ...] | None = None
 
     def node_of(self, device: str) -> str:
         """The PC a receiver's commands and heartbeat go through: a tablet's USB host."""
@@ -237,6 +240,7 @@ def validate(plan: dict[str, Any]) -> IptvPlan:
         videos=videos.strip(),
         primed=prime == "On",  # tablets too since 2026-11-26 (iptv 4.5: the app primes)
         sender_ip=_sender_ip(plan, sender),
+        spare_wifi_keep=_spare_wifi_keep(plan, sender),
         on_air=on_air,
         always_on=broadcast == "Always-on",
         evidence=s.get("S-30", DEFAULTS["S-30"]) == "On",
@@ -296,6 +300,18 @@ def _sender_ip(plan: dict[str, Any], sender: str) -> str | None:
         if isinstance(value, str) and value and value != "wifi":
             return value
     return None
+
+
+def _spare_wifi_keep(plan: dict[str, Any], sender: str) -> tuple[str, ...] | None:
+    """GAP-253 (2026-12-12 user: "앱이 끄고 켜게해"): the sender PC turns off its Wi-Fi the
+    test does not use while it sends; the cards with these addresses stay. Never on the
+    Controller's own PC (its Wi-Fi may be how it reaches the others, or this person)."""
+    if not sender or sender == plan.get("controller_pc"):
+        return None
+    nics, hosts = plan.get("nics") or {}, plan.get("hosts") or {}
+    keep = tuple(dict.fromkeys(str(v) for v in (nics.get(sender), hosts.get(sender))
+                               if isinstance(v, str) and v and v != "wifi"))  # fmt: skip
+    return keep or None  # no address known: which card is which is not known either
 
 
 MAX_SLOTS = 4  # receivers in one test (three tablets and one PC)
@@ -391,6 +407,7 @@ def start_steps(p: IptvPlan, skip_send: bool = False) -> list[list[Step]]:
                 "muxrate_bps": p.muxrate_bps,
                 "ttl": p.ttl,
                 **({"local_address": p.nics[p.sender]} if p.sender in p.nics else {}),
+                **_spare(p),  # GAP-253
             },
             timeout_s=15.0,
         )
@@ -415,6 +432,10 @@ def start_steps(p: IptvPlan, skip_send: bool = False) -> list[list[Step]]:
         for device, ch in p.receivers
     ]  # fmt: skip
     return [senders, receivers]
+
+
+def _spare(p: IptvPlan) -> dict[str, Any]:
+    return {} if p.spare_wifi_keep is None else {"spare_wifi_keep": list(p.spare_wifi_keep)}
 
 
 def _tablet_start(p: IptvPlan, device: str, ch: int) -> Step:
@@ -451,6 +472,7 @@ def _primed_start_steps(p: IptvPlan) -> list[list[Step]]:
                 "prime": dict(zip(("p", "q"), prime_ports(p.port, ch, f, slot)[:2], strict=True))
                 | {"flow": f, **({"slot": slot} if slot else {})},
                 **({"local_address": p.nics[p.sender]} if p.sender in p.nics else {}),
+                **_spare(p),  # GAP-253
             },
             timeout_s=15.0,
         )

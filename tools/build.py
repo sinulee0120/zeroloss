@@ -60,9 +60,10 @@ from tools.versioning import (
 ROOT = Path(__file__).resolve().parent.parent
 # 06 4.3: what dpkg must install first. Recommends only: libxcb-cursor0 is for the Agent
 # Desktop window (Qt 6.5+ on X11); an offline ``dpkg -i`` must still install the node, and
-# the SSH install adds it with apt (20 GAP-73 2)
+# the SSH install adds it with apt (20 GAP-73 2). iw reads a wireless card's link (channel,
+# width, rate); without it only the kernel's signal level is read (20 GAP-252)
 DEPENDS = ("adduser", "systemd")
-RECOMMENDS = ("libxcb-cursor0",)
+RECOMMENDS = ("libxcb-cursor0", "iw")
 
 
 def main(argv: list[str], version_file: Path | None = None) -> int:

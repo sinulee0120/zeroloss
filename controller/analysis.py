@@ -32,6 +32,22 @@ def seconds_of(raw: Path) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def clips_of(raw: Path) -> list[dict[str, Any]]:
+    """What each evidence packet clip showed (``raw/<device>/*_ev_*.json`` reading):
+    {"device", "ch", "e", "missing"} (2026-12-11, R-22's held-and-let-go note)."""
+    out: list[dict[str, Any]] = []
+    for f in sorted(raw.glob("*/*_ev_e*_ch*.json")) if raw.is_dir() else []:
+        try:
+            info = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        r = info.get("reading") if isinstance(info, dict) else None
+        if isinstance(r, dict) and r.get("missing"):
+            out.append({"device": f.parent.name, "ch": info.get("ch"), "e": info.get("e"),
+                        "missing": r["missing"]})  # fmt: skip
+    return out
+
+
 def reanalyze(run_dir: Path, modules_dir: Path) -> bool:
     """True when the report was rewritten; False when there is nothing to do (no
     report, no records) or the module cannot be loaded (the first pass stays)."""
@@ -59,7 +75,7 @@ def reanalyze(run_dir: Path, modules_dir: Path) -> bool:
     except (OSError, ValueError):
         offsets = {}
     data = {"summaries": summaries, "events": read_jsonl(run_dir / "events.log"),
-            "seconds": seconds, "offsets": offsets,
+            "seconds": seconds, "offsets": offsets, "clips": clips_of(run_dir / "raw"),
             "multicast_path": (summary.get("dut") or {}).get("multicast_path"),
             "earlier": earlier_runs(run_dir.parent, run_dir.name)}  # R-11  # fmt: skip
     fields = analysis_fields(rules, plan, data, "records")

@@ -41,12 +41,24 @@ def _offsets(run_dir: Path) -> dict[str, float]:
         return {}
 
 
+def _stop_at(run_dir: Path) -> float | None:
+    """Run time the run began to stop (the Controller's ``run: RUNNING -> STOPPING``)."""
+    try:
+        events = read_jsonl(run_dir / "events.log")
+    except OSError:
+        return None
+    return min((float(e["run_s"]) for e in events
+                if "RUNNING -> STOPPING" in str(e.get("text") or "")
+                and isinstance(e.get("run_s"), int | float)), default=None)  # fmt: skip
+
+
 def write_data_files(
     run_dir: Path,
 ) -> tuple[dict[str, list[list[Any]]], list[int], dict[str, dict[str, Any]]]:
     """1-second records (``raw/``) → ``data/data_hNNN.js`` per run-clock hour and the
     1-minute summaries for the page. Nothing when the records are not here yet."""
     offsets = _offsets(run_dir)
+    stop_at = _stop_at(run_dir)
     hours: dict[int, dict[str, list[list[Any]]]] = {}
     minutes: dict[str, dict[int, list[Any]]] = {}
     bursts: dict[
@@ -74,7 +86,11 @@ def write_data_files(
                     m[i] = v if m[i] is None else min(m[i], v)
             # a loss burst (GAP-147, the reference board's "Loss bursts"): consecutive
             # seconds that lost packets or got none; a good second ends it
-            if lost > 0 or x.get("rx") == 0:
+            # 2026-12-12 (R20261212-104150: "5 burst(s), 4 packet(s) lost", the fifth the
+            # second the sender stopped in): no packets in a second reaching into the stop is
+            # the stop's (CLAUDE.md: its normal effects are no error), as R-08 leaves it
+            stop_tail = stop_at is not None and t + 1 > stop_at and lost == 0
+            if (lost > 0 or x.get("rx") == 0) and not stop_tail:
                 runs = bursts.setdefault(key, [])
                 if (
                     runs and int(x["e"]) - runs[-1][4] <= BURST_GAP_S
@@ -232,7 +248,7 @@ def evidence_list(run_dir: Path, offsets: dict[str, float]) -> list[dict[str, An
             "device": dev, "ch": ch, "t": float(info.get("e") or 0) + offsets.get(f"{dev}|{ch}", 0.0),
             "why": list(info.get("why") or []), "packets": info.get("packets"),
             "picture": rel + info["picture"] if info.get("picture") and (f.parent / info["picture"]).is_file() else None,
-            "pcap": rel + info["pcap"] if info.get("pcap") else None,
+            "pcap": rel + info["pcap"] if info.get("pcap") and (f.parent / info["pcap"]).is_file() else None,
             "video": rel + info["video"] if info.get("video") and (f.parent / info["video"]).is_file() else None,
             "kept_less": info.get("kept_less"), "from_s": info.get("from_s"), "to_s": info.get("to_s"),
             "reading": str((info.get("reading") or {}).get("text") or ""),
@@ -421,13 +437,18 @@ function gapsHtml(){var seen={},names={};devs().forEach(function(d){d.cells.filt
 /* 03 F23 (GAP-154): what the receiving PC kept around each trouble second in the range:
    the picture rendered from the packets it received (S-30 On) and the packets themselves
    (pcap: RTP sequence numbers and TS CC in Wireshark). */
+/* GAP-260 (R20261212-151231): a tablet's stall read "lost 1" (its first second) while the
+   burst it began lost 38,219 packets in 12 s: a burst longer than a second is said */
+function inBurst(x){var b=(R.bursts||{})[x.device+"|"+x.ch];if(!b)return null;
+ return (b.list||[]).filter(function(r){return r[1]>1&&x.t>=r[0]-1.5&&x.t<r[0]+r[1]+0.5;})[0]||null;}
 function evidenceHtml(){var ev=(R.evidence||[]).filter(function(x){return x.t>=st.from&&x.t<st.to;});
  if(!(R.evidence||[]).length)return "<p>No trouble second kept evidence in this test.</p>";
  if(!ev.length)return "<p>None in this range ("+R.evidence.length+" in the whole test).</p>";
  return ev.slice(0,100).map(function(x){var head="<b>"+esc(real(x.t).replace(/^ \(|\)$/g,"")||clk(x.t))+"</b> (run "+hm(x.t)+", second "+Math.round(x.t)+") · "+esc(x.device)+chs(x.ch)+" · "+esc(x.why.join(", "));
   var pic=x.picture?"<a href='"+esc(x.picture)+"' target='_blank'><img src='"+esc(x.picture)+"' loading='lazy' alt='frames around the trouble'></a><div class='cap'>Frames from 1 s before to 3 s after, 4 a second, rendered from the packets this PC received.</div>":"<div class='cap'>No picture (Evidence capture S-30 was Off, or the picture could not be made).</div>";
   var pk=x.pcap?"<a href='"+esc(x.pcap)+"'>Packets (pcap, "+(x.packets||0)+" packets, "+(x.from_s)+" s to +"+(x.to_s)+" s)</a>":x.video?"<a href='"+esc(x.video)+"'>The tablet's screen (video)</a>":"No packet clip"+(x.kept_less?": "+esc(x.kept_less):"");
-  var rd=x.reading?"<p>"+esc(x.reading)+"</p>":"";
+  var rd=x.reading?"<p>"+esc(x.reading)+"</p>":"",bu=inBurst(x);
+  if(bu)head+=" · <b>a "+bu[1]+" s burst from here: "+bu[2]+" packet(s) lost, "+bu[3]+" s with no packet</b>";
   return "<div class='ev'><p>"+head+"</p>"+rd+pic+"<p>"+pk+"</p></div>";}).join("")+(ev.length>100?"<p>"+(ev.length-100)+" more: choose a shorter range.</p>":"");}
 function burstsHtml(){var h="";devs().forEach(function(d){var b=(R.bursts||{})[d.key];
   if(!b){h+="<p>"+esc(d.name)+chs(d.ch)+": the 1-second records are not here yet.</p>";return;}
@@ -569,10 +590,13 @@ function graph(){var host=$("graph");host.innerHTML="";drawnW=host.clientWidth;
 function causes(){var ul="";R.analysis.forEach(function(a){if(a.at_s===null||(a.at_s>=st.from&&a.at_s<st.to))
  ul+="<li>"+a.rule+" ("+a.category+", "+a.confidence+"): "+a.text+"</li>";});
  $("causes").innerHTML=ul||"<li>none</li>";}
-var loaded={},waiting=[];
-window.ZL_DATA=function(h,rows){loaded[h]=rows;waiting.splice(0).forEach(function(f){f();});};
+/* GAP-251: waiters per hour (R20261212-111543: the first hour file in ran every waiter,
+   so a 1-hour range drew "6 buckets of 10 s", hour 0 not in yet); one request per hour */
+var loaded={},waiting={};
+window.ZL_DATA=function(h,rows){loaded[h]=rows;var w=waiting[h]||[];delete waiting[h];w.forEach(function(f){f();});};
 function hour(h,then){if(loaded[h]){then();return;}if(R.hours.indexOf(h)<0){then();return;}
- waiting.push(then);var s=document.createElement("script");s.src=R.data_dir+"/data_h"+("00"+h).slice(-3)+".js";
+ if(waiting[h]){waiting[h].push(then);return;}
+ waiting[h]=[then];var s=document.createElement("script");s.src=R.data_dir+"/data_h"+("00"+h).slice(-3)+".js";
  document.head.appendChild(s);}
 /* GAP-147 (the reference's "Fine-grained view (10 s)"): the 1-second records of the range
    in 10-second buckets, so a test shorter than 5 minutes, or one bad minute, shows its

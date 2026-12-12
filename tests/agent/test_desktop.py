@@ -441,3 +441,67 @@ def test_the_link_reports_on_a_fixed_one_second_grid(tmp_path: Path) -> None:
     link._loop()
     assert [round(x, 6) for x in at[:6]] == [1.0, 2.0, 3.0, 8.0, 9.0, 10.0]  # one round at once
     link._client.close()
+
+
+def test_a_player_installed_after_the_desktop_started_is_found(tmp_path: Path) -> None:
+    """GAP-264 (R20261212-175251): after an update the Desktop started again while the
+    iptv module was still being installed; every job then failed with RCV-019 "no player
+    for module iptv" for the whole test. A missing player reads the modules again."""
+    started: list[str] = []
+
+    class Part:
+        state = "RUNNING"
+
+        def start(self) -> None:
+            started.append("player")
+
+    installed: dict[tuple[str, str], Any] = {}
+    link = DesktopLink(1, {}, tmp_path / "d", reload=lambda: dict(installed))
+    gone = link._start({"id": "R/x/ch2/player", "module": "iptv", "kind": "player"})
+    assert gone.failed == "this Agent Desktop has no player for module iptv"  # still not there
+    installed[("iptv", "player")] = lambda *a: Part()  # the install finished
+    run = link._start({"id": "R/x/ch2/player", "module": "iptv", "kind": "player"})
+    assert run.failed is None and started == ["player"]
+
+
+def test_the_desktop_keeps_its_stderr_in_a_log_with_one_old_file(tmp_path: Path) -> None:
+    """GAP-265: started from a shell or the autostart, the Desktop's stderr went nowhere."""
+    import io
+    import sys
+
+    from agent.desktop import upkeep as app
+
+    (tmp_path / app.LOG_NAME).write_text("x" * (app.LOG_MAX_BYTES + 1), encoding="utf-8")
+    before, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        app.keep_log(tmp_path)
+        print("module iptv has no Desktop part: gone", file=sys.stderr)
+        screen = sys.stderr.streams[0].getvalue()  # type: ignore[attr-defined]
+    finally:
+        log = sys.stderr.streams[1]  # type: ignore[attr-defined]
+        sys.stderr = before
+        log.close()
+    assert "no Desktop part" in screen  # still on the screen too
+    assert "no Desktop part" in (tmp_path / app.LOG_NAME).read_text(encoding="utf-8")
+    assert (tmp_path / f"{app.LOG_NAME}.1").stat().st_size > app.LOG_MAX_BYTES
+
+
+def test_the_desktop_starts_again_once_new_modules_have_settled() -> None:
+    """GAP-269 (build 1938): after an update the Desktop came back before the node
+    installed the new modules and kept the old build's player until its next start."""
+    from agent.desktop.upkeep import ModulesChanged
+
+    disk = {"iptv": 1, "throughput": 1}
+    t = [0.0]
+    changed = ModulesChanged(lambda: dict(disk), lambda: t[0], settle_s=5.0)
+    t[0] = 10.0
+    assert changed() is False  # nothing installed
+    disk["iptv"] = 2  # iptv installed
+    assert changed() is False
+    t[0] = 13.0
+    disk["throughput"] = 2  # then throughput: still installing
+    assert changed() is False
+    t[0] = 17.0
+    assert changed() is False  # 4 s quiet
+    t[0] = 18.5
+    assert changed() is True  # settled: start again with the new modules

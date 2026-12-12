@@ -13,6 +13,7 @@ import getpass
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 from agent.desktop.link import DesktopLink
 from agent.desktop.screen_guard import Bus, ScreenGuard, WinScreen
 from agent.desktop.supervise import CHILD, START_AGAIN, supervise
+from agent.desktop.upkeep import ModulesChanged, keep_log, module_stamps
 from agent.desktop.view import ACTIVE, StatusView, status_view
 from agent.desktop.window import StatusWindow
 from core.blocks.tool_dirs import add_windows_tool_dirs
@@ -90,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(CHILD, action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     given = list(sys.argv[1:] if argv is None else argv)
+    if getattr(sys, "frozen", False):  # the installed Desktop: its watcher and child log
+        keep_log(args.data or work_dir())
     if getattr(sys, "frozen", False) and not args.child:  # the installed Desktop
         return supervise(given)  # GAP-224: started again when it dies, not after Quit
     add_windows_tool_dirs()  # Windows node setup: the bundled mpv (06 4.2, 2026-11-21)
@@ -103,10 +107,25 @@ def main(argv: list[str] | None = None) -> int:
     apply_palette(app)
     folder = args.data or work_dir()
     entries, errors = load_desktop_entries(args.modules)
-    factories = {(mid, kind): make for mid, e in entries.items()
-                 for kind, make in getattr(e, "jobs", {}).items()}  # fmt: skip
+    for mid, why in errors.items():  # GAP-265: kept in desktop.log as well as shown
+        print(f"module {mid} has no Desktop part: {why}", file=sys.stderr, flush=True)
     rows_of = {mid: e.status_rows for mid, e in entries.items() if hasattr(e, "status_rows")}
-    link = DesktopLink(args.port, factories, folder)
+
+    def players() -> dict[tuple[str, str], Any]:
+        return {(mid, kind): make for mid, e in entries.items()
+                for kind, make in getattr(e, "jobs", {}).items()}  # fmt: skip
+
+    def reload() -> dict[tuple[str, str], Any]:
+        """GAP-264: the installed modules again (an update finished after this start)."""
+        got, why = load_desktop_entries(args.modules)
+        print(f"modules read again: {sorted(got)}; failed: {why}", file=sys.stderr, flush=True)
+        entries.update(got)
+        errors.clear()
+        errors.update(why)
+        rows_of.update({m: e.status_rows for m, e in got.items() if hasattr(e, "status_rows")})
+        return players()
+
+    link = DesktopLink(args.port, players(), folder, reload=reload)
     settings = Settings(folder / "desktop.json")
 
     def view() -> StatusView:
@@ -169,7 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         """06 11.5 step 7: the node was updated -> this Desktop starts again as the new
         build (installed program only), when no player of a test is running."""
         built = ((link.status or {}).get("node") or {}).get("build")
-        if getattr(sys, "frozen", False) and built and built != own and not link.running_jobs:
+        renewed = (built and built != own) or modules_changed()  # GAP-269: modules too
+        if getattr(sys, "frozen", False) and renewed and not link.running_jobs:
             link.stop()
             server.close()
             if args.child:  # the watcher starts the new build at once (GAP-224)
@@ -178,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
     own = read_build()
+    modules_changed = ModulesChanged(lambda: module_stamps(args.modules), time.monotonic)
     win.timer.timeout.connect(after_update)
     win.place_bottom_right()
     win.show()

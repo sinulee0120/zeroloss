@@ -97,13 +97,13 @@
   },
   "human.pc.consider_sender_wifi_off": {
    "what": "Consider turning off the sender PC's Wi-Fi",
-   "how": "The sender PC has Wi-Fi on that the test does not use. A Wi-Fi driver that resets can hold up sending, and the losses then look like the router's. Turn it off on that PC if you want to, then press Done. ZeroLoss does not turn it off.",
+   "how": "The sender PC has Wi-Fi on that the test does not use, and ZeroLoss could not turn it off (it does so while the PC sends, and turns it back on after). A Wi-Fi driver that resets can hold up sending, and the losses then look like the router's. Turn it off on that PC if you want to, then press Done.",
    "repeat": "every",
    "opened_by": {"ZL-NET-025": false}
   },
   "human.card.put_back": {
    "what": "Put a card setting back by hand",
-   "how": "The test changed a card setting and could not put it back. Do what Why says, then press Fixed, check again (or Continue anyway, or Stop the test).",
+   "how": "The test changed a card setting and could not put it back. Do what Why says, then press Fixed, check again (or Continue anyway, or Stop the test) when it offers them, else Done.",
    "repeat": "every",
    "opened_by": {"ZL-NET-024": false}
   },

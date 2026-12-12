@@ -380,7 +380,7 @@
   "ZL-NET-025": {
    "what": "The sender PC has Wi-Fi on that the test does not use",
    "why": "A Wi-Fi driver on the sender PC that resets can hold up the sending for seconds (2026-10-22: ath9k reset storms, the stream reached the receiver 4.8 s late).",
-   "fix": "Turn that Wi-Fi off on the sender PC during tests if you want to. ZeroLoss only advises; the test goes on."
+   "fix": "ZeroLoss turns it off while the sender PC sends and back on after (GAP-253); this says it could not, or it came on again. Turn it off on that PC during tests if you want to; the test goes on."
   },
   "ZL-NET-024": {
    "what": "A card setting the test changed was not put back",

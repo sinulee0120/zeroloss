@@ -27,6 +27,7 @@ ROOTS = [
     "vlc",
     "libxcb-cursor0",
     "iperf3",  # the throughput test (2026-10-31 kit)
+    "iw",  # a wireless card's link (GAP-252)
     "adduser",
     "systemd",
     # TSDuck's own dependencies (its .deb comes with the kit)

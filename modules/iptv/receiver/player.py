@@ -198,7 +198,7 @@ def mpv_argv(cfg: PlayerConfig, ipc_path: str) -> list[str]:
     return [*argv, url]
 
 
-def make_player(cfg: PlayerConfig, on_event: Callable[[str, str, str], None]) -> VlcPlayer:
+def make_player(cfg: PlayerConfig, on_event: Callable[..., None]) -> VlcPlayer:
     """The player S-26 names."""
     return MpvPlayer(cfg, on_event) if cfg.kind == "mpv" else VlcPlayer(cfg, on_event)
 
@@ -247,7 +247,7 @@ class VlcPlayer:
     def __init__(
         self,
         cfg: PlayerConfig,
-        on_event: Callable[[str, str, str], None],
+        on_event: Callable[..., None],  # (code, level, text[, data])
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg
@@ -332,7 +332,10 @@ class VlcPlayer:
                 return
             self._r.gave_up = False
             self._rearm = True  # the worker starts the count again (_restart)
-        self._event("ZL-INFO", "info", "Packets are back — starting the player again")
+        # 2026-12-11 review: RCV-020 "left stopped" stayed open after the player started
+        # again (an info reaches the Controller only with clears), as Agent Desktop's does
+        self._event("ZL-INFO", "info", "Packets are back — starting the player again",
+                    {"clears": ["ZL-RCV-020"]})  # fmt: skip
 
     def take_second(self) -> PlaySecond:
         """The playback value of the second since the last call (iptv 3.1, 3.6)."""

@@ -159,8 +159,11 @@ def test_records_are_fetched_after_the_report(lab: Any, hd_file: Path) -> None:
     got = collect(rc.reports_dir, run_id, rc.devices.all(), rc.boot_id)
     assert got["missing"] == {} and got["files"], got
     assert all(f["state"] == "got" for f in got["files"])
-    fetched = list((rc.reports_dir / run_id / "raw").rglob("*.jsonl"))
+    # every file fetched, not only the 1-second records: a packet lost on a loaded test PC
+    # also writes its evidence clip (receiverPC 2026-12-11: 1 .jsonl of 4 files in a batch)
+    fetched = [f for f in (rc.reports_dir / run_id / "raw").rglob("*") if f.is_file()]
     assert len(fetched) == len(got["files"])
+    assert any(f.suffix == ".jsonl" for f in fetched)
 
 
 def test_run_clock_events_timeline_and_both_analysis_passes(lab: Any, hd_file: Path) -> None:

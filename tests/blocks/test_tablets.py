@@ -13,7 +13,15 @@ from typing import Any
 import pytest
 
 from core.blocks.adb import Adb
-from core.blocks.tablets import TabletError, Tablets, parse_battery, parse_ipv4, parse_version
+from core.blocks.tablets import (
+    TabletError,
+    Tablets,
+    parse_battery,
+    parse_ipv4,
+    parse_version,
+    ui_asks_input,
+    ui_find,
+)
 
 BATTERY = """Current Battery Service state:
   AC powered: false
@@ -504,3 +512,73 @@ def test_a_log_slice_is_taken_by_the_tablets_own_clock(tmp_path: Path) -> None:
     assert "-T '07-28 21:59:13.000'" in cmd and "-e 'L2ConnectedState screen=|" in cmd
     text = out.read_text(encoding="utf-8")
     assert text.startswith("# tablet clock 2026-07-28 22:04:13") and "WifiClientModeImpl" in text
+
+
+WIFI_LIST = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
+<node index="0" text="" class="android.widget.FrameLayout" bounds="[0,0][1600,2560]">
+<node index="1" text="Wi-Fi" class="android.widget.TextView" bounds="[40,100][400,180]" />
+<node index="2" text="Lab 5G" class="android.widget.TextView" bounds="[200,700][900,760]" />
+<node index="3" text="Sign-in is required." class="android.widget.TextView"
+ bounds="[200,760][900,800]" /></node></hierarchy>"""
+ASKS = WIFI_LIST.replace(
+    'class="android.widget.TextView" bounds="[40,100]',
+    'class="android.widget.EditText" bounds="[40,100]',
+)
+
+
+def test_a_saved_network_android_turned_off_is_tapped_in_settings(tmp_path: Path) -> None:
+    """GAP-242 (2026-12-11 user "다 해"): Android had marked the saved test network
+    "permanently disabled" (no internet), so tablet-1 stayed on no Wi-Fi; one tap on its
+    row in Settings joined it with the password the tablet keeps. Nothing is typed."""
+    assert ui_find(WIFI_LIST, "Lab 5G") == (550, 730) and ui_find(WIFI_LIST, "Lab") is None
+    assert not ui_asks_input(WIFI_LIST) and ui_asks_input(ASKS)
+    state = {"on": "Wifi is not connected", "screen": WIFI_LIST, "after_tap": "join"}
+
+    class TapAdb(FakeAdb):
+        def __call__(self, argv: Sequence[str], timeout: float) -> tuple[int, str]:
+            cmd = " ".join(argv[1:])
+            self.calls.append(cmd)
+            if cmd.endswith("list-networks"):
+                return 0, "Network Id  SSID  Security type\n1  Lab 5G  wpa2-psk\n"
+            if cmd.endswith("cat /sdcard/zl-ui.xml"):
+                return 0, state["screen"]
+            if " input tap " in cmd:
+                if state["after_tap"] == "join":
+                    state["on"] = 'Wifi is connected to "Lab 5G"'
+                else:
+                    state["screen"] = ASKS  # Android wants the password
+                return 0, ""
+            if cmd.endswith("cmd wifi status"):
+                return 0, state["on"]
+            return super().__call__(argv, timeout)
+
+    fake = TapAdb(1, "")
+    t = Tablets(Adb(lambda: "adb", fake), tmp_path / "x.apk")
+    got = t.tap_saved("A1", "Lab 5G", wait_s=2.0, settle_s=0)
+    assert got == {"joined": True, "ssid": "Lab 5G", "ip": "192.168.45.77"}
+    assert "-s A1 shell input tap 550 730" in fake.calls
+    assert fake.calls[-1] == "-s A1 shell input keyevent KEYCODE_HOME"  # back home
+    assert t.tap_saved("A1", "Other", settle_s=0) == {
+        "joined": False, "why": "'Other' is not saved on the tablet"}  # fmt: skip
+    state.update(on="Wifi is not connected", screen=WIFI_LIST, after_tap="ask")
+    fake.calls.clear()
+    got = t.tap_saved("A1", "Lab 5G", wait_s=2.0, settle_s=0)
+    assert got["joined"] is False and "nothing was typed" in got["why"]
+    assert "-s A1 shell input keyevent KEYCODE_BACK" in fake.calls
+    assert not [c for c in fake.calls if " input text " in c]
+    # the network a test held is remembered for the next start (TAB-019 hold)
+    assert t.last_wifi("A1") is None
+    t.hold_wifi("A1", "Lab 5G")
+    assert Tablets(Adb(lambda: "adb", fake), tmp_path / "x.apk").last_wifi("A1") == "Lab 5G"
+
+    # 2026-12-11 review: adb failing on the saved list raised TabletError out of the
+    # tap and ended the tablet's start; it is a reason like any other
+    class Offline(TapAdb):
+        def __call__(self, argv: Sequence[str], timeout: float) -> tuple[int, str]:
+            if " ".join(argv[1:]).endswith("list-networks"):
+                return 1, "error: device offline"
+            return super().__call__(argv, timeout)
+
+    got = Tablets(Adb(lambda: "adb", Offline(1, "")), tmp_path / "x.apk").tap_saved(
+        "A1", "Lab 5G", settle_s=0)  # fmt: skip
+    assert got["joined"] is False and got["why"]

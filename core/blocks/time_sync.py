@@ -19,6 +19,7 @@ Controller's counters, so that is harmless. Short OS calls with a time limit onl
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,9 @@ from pathlib import Path
 from typing import Any
 
 TIMEOUT_S = 10.0
+# automatic tests: no node they start (in the test or a frozen program) changes this PC
+# (2026-12-12, GAP-257: build tests' frozen nodes turned the T460's NTP off)
+KEEP_ENV = "ZEROLOSS_KEEP_PC_SETTINGS"
 NTP_READ_S = 60.0  # how often the heartbeat's "ntp" is read again (a short OS call)
 
 Run = Callable[[list[str]], tuple[int, str]]
@@ -66,6 +70,9 @@ class TimeSyncGuard:
             if self.custody.exists():
                 self._state, self._why = "held", None
                 return None
+            if os.environ.get(KEEP_ENV) == "1":
+                self._state, self._why = "not held", f"{KEEP_ENV}=1 (tests)"
+                return None
             on = self._ntp_on()
             if on is None:
                 self._state = "not held"
@@ -75,15 +82,20 @@ class TimeSyncGuard:
             if not on:
                 self._state, self._why = "off", None  # already off: nothing to put back
                 return None
-            rc, out = self.run(["timedatectl", "set-ntp", "false"])
-            if rc != 0:
-                self._state, self._why = "not held", f"timedatectl set-ntp false: {out[-200:]}"
-                return self._why
+            # written down before it is turned off (2026-12-12, GAP-257: the T460's NTP was
+            # found off with no record, so nothing would ever turn it on): a stop in between
+            # leaves a record of a change not made, which release() simply makes again
             try:
                 self.custody.write_text(json.dumps({"turned_off": True}), encoding="utf-8")
             except OSError as e:
-                self.run(["timedatectl", "set-ntp", "true"])  # cannot remember it: undo
                 self._state, self._why = "not held", f"cannot keep the record: {e}"
+                return self._why
+            rc, out = self.run(["timedatectl", "set-ntp", "false"])
+            # a refusal or a timeout: what counts is what it is now (2026-12-12 receiverPC: a
+            # busy T460 took 11 s, past the time limit, and timedated still turned it off)
+            if rc != 0 and self._ntp_on() is not False:
+                self.custody.unlink(missing_ok=True)
+                self._state, self._why = "not held", f"timedatectl set-ntp false: {out[-200:]}"
                 return self._why
             self._state, self._why = "held", None
             return None

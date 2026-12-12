@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,11 @@ API_TIMEOUT_S = 5.0
 TIMER_SCANNERS = ("com.samsung.android.mcfds",)
 JOIN_WAIT_S = 30.0  # 09 TAB-014: the SSID and address are checked for 30 s
 SCAN_EVERY_S = 30.0  # a tablet is asked for a fresh Wi-Fi scan at most this often
+WIFI_LAST = "wifi-last.json"  # the network each tablet was last held on (GAP-242)
+TAP_LOOKS = 3  # GAP-242: the Wi-Fi list is read this many times, scrolled in between
+TAP_SETTLE_S = 2.0  # ... after Settings opened or the list scrolled
+UI_DUMP = "/sdcard/zl-ui.xml"
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 WIFI_HELD = "wifi-held.json"  # what hold_wifi changed on each tablet, to put back
 # what a tablet's evidence keeps of its own log (receiverPC 2026-12-05, measured on
 # tablet-2): the 3-s Wi-Fi samples (their tag carries an instance id, so a tag filter
@@ -262,6 +268,42 @@ def usb_adb_devices(root: Path = USB_DEVICES) -> int:
     except OSError:
         return 0
     return len(found)
+
+
+def ui_find(xml_text: str, text: str) -> tuple[int, int] | None:
+    """The centre of the first on-screen element whose text is ``text`` (a ``uiautomator
+    dump``), None when it is not on the screen."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for node in root.iter("node"):
+        m = _BOUNDS_RE.fullmatch(node.get("bounds") or "")
+        if node.get("text") == text and m:
+            x1, y1, x2, y2 = (int(v) for v in m.groups())
+            if x2 > x1 and y2 > y1:
+                return (x1 + x2) // 2, (y1 + y2) // 2
+    return None
+
+
+def ui_screen(xml_text: str) -> tuple[int, int] | None:
+    """The screen size: the widest bounds in the dump."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    sizes = [(int(m.group(3)), int(m.group(4))) for node in root.iter("node")
+             if (m := _BOUNDS_RE.fullmatch(node.get("bounds") or ""))]  # fmt: skip
+    return max(sizes, default=None)
+
+
+def ui_asks_input(xml_text: str) -> bool:
+    """A text field on the screen: Android asks for the password (the saved one is gone)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    return any(n.get("class") == "android.widget.EditText" for n in root.iter("node"))
 
 
 class TabletError(Exception):
@@ -587,6 +629,7 @@ class Tablets:
                                                           "get-ipreach-disconnect"]))  # fmt: skip
         except AdbError as e:
             raise TabletError("read the Wi-Fi reachability setting", e.why) from e
+        self._keep_last_wifi(serial, ssid)
         held = self._wifi_held()
         h: dict[str, Any] = {**held.get(serial, {}), "ssid": ssid}
         changed = []
@@ -628,6 +671,88 @@ class Tablets:
                     out.append({"what": f"{sn} {what}", "ok": False, "detail": e.why})
         self._keep_wifi_held(held)
         return out
+
+    # ------------------------------------------------------------------ the tap (GAP-242)
+
+    def _keep_last_wifi(self, serial: str, ssid: str) -> None:
+        f = self.apk.parent / WIFI_LAST
+        try:
+            got = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            got = {}
+        got = {**(got if isinstance(got, dict) else {}), serial: ssid}
+        with contextlib.suppress(OSError):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(got), encoding="utf-8")
+
+    def last_wifi(self, serial: str) -> str | None:
+        """The network this tablet was last held on in a test (TAB-019), None if never."""
+        try:
+            got = json.loads((self.apk.parent / WIFI_LAST).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        ssid = got.get(serial) if isinstance(got, dict) else None
+        return str(ssid) if ssid else None
+
+    def _ui(self, serial: str) -> str:
+        self.adb.shell(serial, ["uiautomator", "dump", UI_DUMP])
+        try:
+            return self.adb.shell(serial, ["cat", UI_DUMP])
+        finally:
+            with contextlib.suppress(AdbError):
+                self.adb.shell(serial, ["rm", "-f", UI_DUMP])
+
+    def tap_saved(self, serial: str, ssid: str, wait_s: float = JOIN_WAIT_S,
+                  settle_s: float = TAP_SETTLE_S) -> dict[str, Any]:  # fmt: skip
+        """2026-12-11 (user "다 해", 09 TAB-005, 20 GAP-242): Android had marked the saved
+        test network "permanently disabled" (no internet: "Sign-in is required"), so the
+        tablet stayed on no Wi-Fi and Wi-Fi off/on did not bring it back; ``cmd wifi`` has
+        no enable-network, and connect-network wants the password. One tap on its row in
+        Settings, Wi-Fi joins it with the password the tablet keeps (receiverPC did this by
+        hand over adb). Nothing is typed: if Android asks for the password, it is closed
+        and said. Only a network the tablet has saved. Back to the home screen after."""
+        try:
+            if ssid not in [x.strip() for x in self.saved_networks(serial)]:
+                return {"joined": False, "why": f"{ssid!r} is not saved on the tablet"}
+            self.adb.shell(serial, ["input", "keyevent", "KEYCODE_WAKEUP"])
+            self.adb.shell(serial, ["am", "start", "-a", "android.settings.WIFI_SETTINGS"])
+            at = None
+            for look in range(TAP_LOOKS):
+                time.sleep(settle_s)
+                ui = self._ui(serial)
+                at = ui_find(ui, ssid)
+                if at is not None or look == TAP_LOOKS - 1:
+                    break
+                size = ui_screen(ui)
+                if size is None:
+                    break
+                w, h = size
+                self.adb.shell(serial, ["input", "swipe", str(w // 2), str(h * 3 // 4),
+                                        str(w // 2), str(h // 4), "300"])  # fmt: skip
+            if at is None:
+                return {"joined": False, "why": f"{ssid!r} was not in the Wi-Fi list on the "
+                        "screen (locked screen, or out of range)"}  # fmt: skip
+            self.adb.shell(serial, ["input", "tap", str(at[0]), str(at[1])])
+            deadline = time.monotonic() + wait_s
+            asked = False
+            while time.monotonic() < deadline:
+                time.sleep(min(settle_s, 1.0) if settle_s else 0)
+                on = parse_ssid(self.adb.shell(serial, ["cmd", "wifi", "status"]))
+                ip = self._ip(serial)
+                if on == ssid and ip:
+                    return {"joined": True, "ssid": ssid, "ip": ip}
+                if not asked:
+                    asked = True
+                    if ui_asks_input(self._ui(serial)):
+                        self.adb.shell(serial, ["input", "keyevent", "KEYCODE_BACK"])
+                        return {"joined": False, "why": f"Android asked for the password of "
+                                f"{ssid!r} (it does not keep it): nothing was typed"}  # fmt: skip
+            return {"joined": False, "why": f"not on {ssid!r} after {wait_s:.0f} s"}
+        except (AdbError, TabletError) as e:  # saved_networks says TabletError
+            return {"joined": False, "why": e.why}
+        finally:
+            with contextlib.suppress(AdbError):
+                self.adb.shell(serial, ["input", "keyevent", "KEYCODE_HOME"])
 
     def saved_security(self, serial: str, ssid: str) -> str | None:
         """How the tablet keeps ``ssid`` ("Open", "WPA2", "WPA3"; None: not saved)."""

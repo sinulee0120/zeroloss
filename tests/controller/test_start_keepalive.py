@@ -88,3 +88,60 @@ def test_one_missed_answer_during_warm_up_does_not_end_the_start() -> None:
     rc._heartbeat = heartbeat
     rc._wait_measuring()  # no error: the next answer came, warm-up done
     assert calls["rx"] == 2
+
+
+def test_every_pc_hears_from_us_while_a_slow_start_step_waits(monkeypatch: Any) -> None:
+    """GAP-243 (2026-12-11 review): the start's steps go one PC at a time; a tablet's
+    start that joins a Wi-Fi (up to 30 s) or taps its saved network (GAP-242) left the
+    sender without a request past its 10 s (CTL-008). Now every PC is asked each second
+    while a step waits, on its own client, and the asking ends with the steps."""
+    import controller.run as run
+    from core.protocol.envelope import ZlError
+
+    asked: list[str] = []
+    closed: list[str] = []
+
+    class Client:
+        def __init__(self, host: str, port: int, boot: str, name: str) -> None:
+            self.name = name
+
+        def get(self, path: str, **_: Any) -> dict[str, Any]:
+            # never the heartbeat: it hands over the PC's new events once (receiverPC
+            # 2026-12-11: a start's SND-001 never reached the run's events)
+            assert path == "/v1/health"
+            asked.append(self.name)
+            if self.name == "rx":  # busy with the step, no answer: the others still asked
+                raise ZlError("DSC-014", "no answer")
+            return {}
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    monkeypatch.setattr(run, "NodeClient", Client)
+    monkeypatch.setattr(run, "START_BEAT_S", 0.02)
+    rc: Any = object.__new__(RunController)
+    rc.boot_id = "b"
+    rc._watch = {n: SimpleNamespace(device=SimpleNamespace(name=n, host="h", port=1))
+                 for n in ("tx", "rx")}  # fmt: skip
+    with rc._beating():
+        time.sleep(0.3)  # the slow step
+    n = len(asked)
+    assert asked.count("tx") >= 5 and asked.count("rx") >= 5
+    assert sorted(closed) == ["rx", "tx"]  # one client each, closed at the end
+    time.sleep(0.1)
+    assert len(asked) == n  # no more asking after the steps
+
+
+def test_the_start_checks_heartbeat_passes_the_pcs_events_on(monkeypatch: Any) -> None:
+    """A heartbeat hands over the PC's new events once (2026-12-11 review, after GAP-243
+    lost a start's SND-001): the start check's heartbeat (step 4) passes them on too."""
+    import controller.run as run
+
+    rc: Any = object.__new__(RunController)
+    got: list[Any] = []
+    rc._forward_events = lambda w, events: got.extend(events)
+    monkeypatch.setattr(run, "get_heartbeat",
+                        lambda c, **_: {"events": [{"code": "ZL-SND-001"}]})  # fmt: skip
+    w = SimpleNamespace(client=None)
+    assert rc._heartbeat_tries("tx", w)["events"] == [{"code": "ZL-SND-001"}]
+    assert got == [{"code": "ZL-SND-001"}]

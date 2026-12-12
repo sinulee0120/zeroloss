@@ -102,6 +102,22 @@ def test_missing_file_and_nics() -> None:
     assert "local_address" not in start_steps(validate(plan()))[0][0].params
 
 
+def test_the_sender_is_told_which_cards_its_wifi_off_must_keep() -> None:
+    """GAP-253 (2026-12-12 user: "앱이 끄고 켜게해"): the sender PC turns its spare Wi-Fi
+    off while it sends; its test card and the Controller's way to it stay. Never on the
+    Controller's own PC, and not when no address of the sender is known."""
+    p = validate(plan(nics={"tx": "100.64.0.1"}, hosts={"tx": "100.64.0.1", "rx": "x"}))
+    assert p.spare_wifi_keep == ("100.64.0.1",)
+    assert start_steps(p)[0][0].params["spare_wifi_keep"] == ["100.64.0.1"]
+    assert "spare_wifi_keep" not in start_steps(p)[1][0].params  # receivers: nothing
+    primed = validate(plan(nics={"tx": "10.0.0.1"}, hosts={"tx": "172.30.1.9"},
+                           settings={"S-18": "On"}))  # fmt: skip
+    assert start_steps(primed)[0][0].params["spare_wifi_keep"] == ["10.0.0.1", "172.30.1.9"]
+    own = validate(plan(nics={"tx": "10.0.0.1"}, controller_pc="tx"))
+    assert own.spare_wifi_keep is None and "spare_wifi_keep" not in start_steps(own)[0][0].params
+    assert validate(plan()).spare_wifi_keep is None
+
+
 def test_mac_mapping() -> None:
     assert mac_of("239.1.1.1") == mac_of("239.129.1.1") == mac_of("224.1.1.1")
     assert mac_of("239.1.1.1") != mac_of("239.1.1.2")

@@ -104,6 +104,12 @@ def test_the_sender_wifi_is_only_advised_once_a_test() -> None:
     r._advise_sender_wifi({"links": links}, "")
     r._advise_sender_wifi({"links": links}, "CH1 sending fell behind real time")
     assert len(told) == 1 and told[0][0] == "ZL-NET-025" and "wlo1 (192.168.0.27)" in told[0][1]
+    # 2026-12-12: the ProBook's Wi-Fi reading fails ("wifi": null) and it was never told
+    told.clear()
+    r._sender_wifi_told = False
+    blind = [links[0], {"nic": "wlo1", "ip": "192.168.0.27", "up": True, "wifi": None}]
+    r._advise_sender_wifi({"links": blind}, "")
+    assert len(told) == 1 and "wlo1 (192.168.0.27)" in told[0][1]
 
 
 def test_net023_closes_when_the_route_works_again() -> None:

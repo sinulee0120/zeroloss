@@ -156,6 +156,7 @@ def test_programs_start_only_through_process_runner() -> None:
         "core/blocks/win_nic_speed.py",  # `powershell` Get/Set-NetAdapter*, 20 s timeout
         "core/blocks/win_wifi.py",  # `netsh wlan`, a timeout per call (15 s; join JOIN_TIMEOUT_S)
         "core/blocks/time_sync.py",  # `timedatectl` show / set-ntp, 10 s timeout
+        "core/blocks/spare_wifi.py",  # `ip link set` / `netsh interface`, 10 s (GAP-253)
         "core/blocks/adb.py",  # `adb ...`, 20 s timeout (install 180 s, TAB-017)
         "core/blocks/wifi_caps.py",  # `iw` / `nmcli` reads and the managed switch, 10 s timeout
         "agent/deployer/update_hold.py",  # `snap refresh --hold`, 30 s timeout (GAP-169)
@@ -182,6 +183,9 @@ def test_programs_start_only_through_process_runner() -> None:
             # the Windows node update (06 11.5, RUN-013): the setup must outlive the Deployer
             # it stops, so it is started detached, the Linux systemd-run job's part; once
             popen_ok = rel == "agent/deployer/win_update.py" and text.count("Popen(") == 1
+            # the installed Agent Desktop is a watcher of the real one, its own program as a
+            # child that a stop ends (GAP-224, GAP-255); not a tool of a test
+            popen_ok |= rel == "agent/desktop/supervise.py" and text.count("Popen(") == 1
             assert popen_ok or not re.search(
                 r"subprocess\.Popen\(|os\.spawn|os\.system\(", text), rel  # fmt: skip
             if re.search(r"subprocess\.run\(", text):

@@ -305,15 +305,26 @@ class ReceiverSession:
         """Normal stop, also the cleanup after FAULT. Refused while IDLE or STOPPING."""
         self.flow.move(State.STOPPING, reason="stop")
         self._halt.set()
+        # 2026-12-11 review: one step that failed (the files on a full disk) left the
+        # player running, the socket open and the session STOPPING for good; every step
+        # runs, the first failure is said after, and the session ends in FAULT then
+        failed: Exception | None = None
         with self._switch_lock:  # a channel change under way ends first
-            self._shutdown()
-            self._finish_files("stop")
-            self._stop_player()
-            self._close_socket()
+            for step in (self._shutdown, lambda: self._finish_files("stop"),
+                         self._stop_player, self._close_socket):  # fmt: skip
+                try:
+                    step()
+                except Exception as e:
+                    failed = failed or e
         if self._power_nic is not None:  # back as it was (GAP-167)
-            wifi_power.release(self._power_nic)
+            try:
+                wifi_power.release(self._power_nic)
+            except Exception as e:
+                failed = failed or e
             self._power_nic = None
-        self.flow.move(State.IDLE, reason="stopped")
+        self.flow.move(State.IDLE if failed is None else State.FAULT, reason="stopped")
+        if failed is not None:
+            raise failed
 
     def take_summaries(self) -> list[dict[str, Any]]:
         with self._lock:

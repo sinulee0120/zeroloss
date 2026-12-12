@@ -164,6 +164,7 @@ class RunController:
         self._route_told = False
         self._wan_route_failed = False  # NET-023 raised and not cleared yet
         self._primed_retried = False
+        self._no_player: dict[str, str] = {}  # GAP-268: PC -> its RCV-019 while starting
         self._clock_told: set[str] = set()  # DSC-009 time sync button, once a PC
         self._problems_report = problems_report  # F21 report table (02 10)
         self._on_finished = on_finished or (lambda: None)  # test over: problems resolved (F21)
@@ -256,6 +257,7 @@ class RunController:
                 self._run_t0 = time.monotonic()
             self._run_dir = None  # a rollback must not touch the last run's files
             self._primed_retried = False  # S-18 Auto's one restart primed (2026-12-04)
+            self._no_player = {}
             cl = self.checklist = Checklist("start", len(STEPS))
             try:
                 self._checks(cl, plan, run_id or new_run_id())
@@ -283,15 +285,17 @@ class RunController:
                         if self._on_broadcast
                         else self._rules.start_steps(self._plan)
                     )
-                    for stage in stages[:-1]:
-                        for step in stage:
-                            self._send(step)
-                            self._step_done(step)
+                    with self._beating():
+                        for stage in stages[:-1]:
+                            for step in stage:
+                                self._send(step)
+                                self._step_done(step)
                     s.detail = f"{sum(len(x) for x in stages[:-1])} started"
                 with cl.step(7) as s:
-                    for step in stages[-1]:
-                        self._send(step)
-                        self._step_done(step)
+                    with self._beating():
+                        for step in stages[-1]:
+                            self._send(step)
+                            self._step_done(step)
                     try:
                         self._wait_measuring()
                     except _RetryPrimed as again:
@@ -984,6 +988,8 @@ class RunController:
                 cards[me.name] = links
             plan = {**plan, "hosts": hosts, "cards": cards, "nics": nics,
                     **self._tablets_present(plan)}  # fmt: skip
+            if self.own is not None:  # GAP-253: its Wi-Fi is never turned off
+                plan["controller_pc"] = self.own()[0].name
             self._rules = load_run_entry(self.modules_dir, str(plan.get("module", "")))
             self._plan = self._rules.validate(plan)
             self._raw_plan = plan
@@ -1487,10 +1493,15 @@ class RunController:
         for _ in range(3):  # a slow PC is not a lost one (2026-10-22 user: "더 오래 걸리는
             # 컴퓨터를 사용하면 어쩔려고"): a start check waits like a command, not 1 s
             try:
-                return get_heartbeat(w.client, timeout_s=CHECK_TIMEOUT_S)
+                hb = get_heartbeat(w.client, timeout_s=CHECK_TIMEOUT_S)
             except ZlError as e:
                 last = e
                 time.sleep(0.5)
+                continue
+            # a heartbeat hands over the PC's new events once: passed on, as every other
+            # heartbeat of a test does (2026-12-11 review, after GAP-243's lost SND-001)
+            self._forward_events(w, hb.get("events") or [])
+            return hb
         assert last is not None
         raise DeviceError(name, last)
 
@@ -1795,6 +1806,50 @@ class RunController:
             raise DeviceError(step.device, e) from e
         return result
 
+    @contextlib.contextmanager
+    def _beating(self) -> Iterator[None]:
+        """CLAUDE.md "1초 heartbeat" (2026-12-11 review, GAP-243): the start's steps go one
+        PC at a time, and a PC already sending or receiving stops by itself after 10 s
+        with no request (S-42, CTL-008). A tablet's start that joins a Wi-Fi (TAB-014, up
+        to 30 s) or taps its saved network (GAP-242) left the sender with none that long:
+        it would have stopped before the test began. Every PC of the test hears from us
+        every second while a step waits (its own clients: the step's is busy). Asked
+        ``/v1/health``, never the heartbeat: a heartbeat hands over the PC's new events
+        once, and these answers are not read (receiverPC 2026-12-11: SND-001 of a start
+        never reached the run's events)."""
+        names = list(self._watch)
+        done = threading.Event()
+
+        def beat() -> None:
+            clients: dict[str, NodeClient] = {}
+            try:
+                while not done.wait(START_BEAT_S):
+                    for name in names:
+                        w = self._watch.get(name)
+                        if w is None or done.is_set():
+                            continue
+                        try:  # a keep-alive only: nothing here may end the start or stop
+                            c = clients.get(name)
+                            if c is None:
+                                d = w.device
+                                c = NodeClient(d.host, d.port, self.boot_id, d.name)
+                                clients[name] = c
+                            c.get("/v1/health", timeout_s=START_BEAT_WAIT_S)
+                        except Exception:  # the step's own answer tells what went wrong
+                            continue
+            finally:
+                for c in clients.values():
+                    with contextlib.suppress(Exception):
+                        c.close()
+
+        t = threading.Thread(target=beat, name="start-beats", daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            done.set()
+            t.join(timeout=START_BEAT_WAIT_S * len(names) + 1)
+
     def _with_password(self, band: Any) -> Any:
         """The password typed for that network; none typed = joined without one (an
         empty box means "no password": 2026-10-17 user, "빈칸이면 암호 없음을 의미")."""
@@ -1822,6 +1877,7 @@ class RunController:
                 if w.device.name not in receivers:
                     with contextlib.suppress(ZlError):
                         self._heartbeat(w)
+            self._fail_without_player(receivers)
             done = True
             for name in receivers:
                 try:
@@ -1911,11 +1967,29 @@ class RunController:
         self._plan = again.plan
         for w in self._wireless.values():  # unicast: M2U means nothing here (K-14)
             w["m2u"] = {"state": "n/a", "why": "primed unicast"}
-        for stage in self._rules.start_steps(self._plan):
-            for step in stage:
-                self._send(step)
-                self._step_done(step)
+        with self._beating():
+            for stage in self._rules.start_steps(self._plan):
+                for step in stage:
+                    self._send(step)
+                    self._step_done(step)
         self._wait_measuring()
+
+    def _fail_without_player(self, receivers: set[str]) -> None:
+        """GAP-268 (2026-12-12 user, "시작 실패로 멈춤"; 09 RCV-019): a receiving PC whose
+        player did not start at all fails the start. R20261212-175251 ran 30 minutes with
+        the T460's Agent Desktop missing its iptv player and the T460 all grey. No video
+        through the network (2026-11-05 user) still goes on without that receiver."""
+        seen: dict[str, str] = getattr(self, "_no_player", {})
+        name = next((n for n in sorted(receivers) if n in seen), None)
+        if name is None:
+            return
+        raise DeviceError(name, ZlError(
+            "RCV-019",
+            f"Player did not start on {name}",
+            seen[name],
+            "Check Agent Desktop on that PC (its window and desktop.log), then press "
+            "Start again.",
+        ))  # fmt: skip
 
     def _warmup_split(self, receivers: set[str]) -> tuple[list[str], list[str]]:
         """Receivers that finished warm-up and those that did not, across the PCs."""
@@ -2177,12 +2251,19 @@ class RunController:
 
     def _advise_sender_wifi(self, info: dict[str, Any], seen: str) -> None:
         """NET-025: the sender PC has a Wi-Fi card connected that the test does not use --
-        a popup that advises turning it off; nothing is turned off by ZeroLoss (2026-10-22
-        user: "팝업만 띄워 툴이나 너가 하지말고 사용자가 끄고 싶으면 끄게"). Once a test."""
+        a popup that advises turning it off (2026-10-22 user: "팝업만 띄워"). Once a test.
+        GAP-253 (2026-12-12 user: "앱이 끄고 켜게해"): the sender turns it off itself while
+        it sends and says so (NET-025 from there when it cannot); at Start nothing is said
+        here then, later only for one that is on again."""
         if getattr(self, "_sender_wifi_told", False) or self._plan is None:
             return
+        if not seen and getattr(self._plan, "spare_wifi_keep", None) is not None:
+            return
         test_ip = str((self._raw_plan or {}).get("nics", {}).get(self._plan.sender) or "")
-        on = [x for x in info.get("links") or [] if isinstance(x, dict) and x.get("wifi")
+        # a wireless card's link always has "wifi", None when its reading failed (2026-12-12:
+        # the ProBook's wlo1 said "wifi": null with an address, and NET-025 never came in
+        # 109 runs; R20261212-093722 its driver reset for 17 s and held up all sending)
+        on = [x for x in info.get("links") or [] if isinstance(x, dict) and "wifi" in x
               and x.get("ip") and str(x.get("ip")) != test_ip]  # fmt: skip
         if not on:
             return
@@ -2212,7 +2293,9 @@ class RunController:
             if e.get("code") == "ZL-SND-025" and w.device.name == self._plan.sender:
                 self._advise_sender_wifi({"links": w.links or []}, str(e.get("text", "")))
             clears = (e.get("data") or {}).get("clears")
-            if e.get("level") not in ("warn", "error") and not clears:
+            # GAP-259: the sender's Wi-Fi turned off and back on for the test is said too
+            spare = (e.get("data") or {}).get("spare_wifi")
+            if e.get("level") not in ("warn", "error") and not clears and not spare:
                 continue
             level: Level = (
                 "error" if e["level"] == "error" else "warn" if e["level"] == "warn" else "info"
@@ -2230,6 +2313,8 @@ class RunController:
             self.bus.publish(ev)
             if level == "error":
                 w.last_error = f"{ev.code} {text}"
+            if ev.code == "ZL-RCV-019" and self.state is RunState.PREPARING:
+                self.__dict__.setdefault("_no_player", {})[w.device.name] = text  # GAP-268
             if ev.code == "ZL-RCV-008" and level == "error":
                 self._stop_asked = f"disk_low: {w.device.name}"  # F10 automatic stop
             if ev.code == "ZL-RCV-009" and level == "error":  # no file can be written
@@ -2575,15 +2660,17 @@ class RunController:
                 self._lock.acquire()
         always_on = bool(getattr(self._rules, "always_on", lambda p: False)(self._plan))
         self._stop_devices(keep_send=always_on and not safe)  # F18: a safe stop ends it all
-        if always_on and not safe and self._plan is not None:
+        if self._plan is not None:
+            # GAP-262 (R20261212-160502): the sender's "Wi-Fi back on" (GAP-253) comes with
+            # its stop and was never read, so the report said the Wi-Fi went off only.
             # SND-015 (2026-11-21, a test that failed on Linux and Windows): the test's hold
             # (S-56: to the planned end + 10 min) stayed on the sender until the broadcast's
             # first keep-alive a second later; a Controller gone right then left the
             # broadcast without an owner for 10 minutes. A heartbeat without a hold ends it
             w = self._watch.get(str(self._plan.sender))
             if w is not None:
-                with contextlib.suppress(ZlError):
-                    get_heartbeat(w.client)
+                with contextlib.suppress(ZlError):  # its stop's events are this test's
+                    self._forward_events(w, get_heartbeat(w.client).get("events") or [])
         if safe:
             self._end_broadcast("the test stopped safely")
         self._pull_summaries()
@@ -2741,18 +2828,21 @@ class RunController:
             if keep_send
             else self._rules.stop_steps(self._plan)
         )
-        for stage in stages:
-            for step in stage:
-                if step.device not in self._watch:
-                    continue
-                try:
-                    self._send(step)
-                except ZlError as e:
-                    if e.code.endswith("DSC-011"):  # it stopped by itself first (CTL-008): clean
-                        self._event("ZL-INFO", "info", f"{step.device} had already stopped "
-                                    "by itself", step.device)  # fmt: skip
+        # a tablet's stop may wait up to 30 s; the sender, stopped last, must not stop by
+        # itself meanwhile (the receivers still measuring would count its end as lost)
+        with self._beating():
+            for stage in stages:
+                for step in stage:
+                    if step.device not in self._watch:
                         continue
-                    self._event(e.code, "error", f"Stop on {step.device} failed: {e.what}")
+                    try:
+                        self._send(step)
+                    except ZlError as e:
+                        if e.code.endswith("DSC-011"):  # it stopped by itself (CTL-008): clean
+                            self._event("ZL-INFO", "info", f"{step.device} had already "
+                                        "stopped by itself", step.device)  # fmt: skip
+                            continue
+                        self._event(e.code, "error", f"Stop on {step.device} failed: {e.what}")
 
     # ---------------------------------------------------------------- helpers
 
@@ -2952,6 +3042,8 @@ HOLD_MARGIN_S = 600  # S-56: the PCs go on 10 min past the planned end without u
 AWAY_S = 5.0  # a 1-second loop that took this long: the Controller was away (asleep)
 CASES_OVERRUN = 4  # a test of cases stops only this many times past its estimate
 CHECK_TIMEOUT_S = 10.0  # a start check's question to a PC: a slow PC still answers
+START_BEAT_S = 1.0  # while a start step waits, every PC hears from us this often
+START_BEAT_WAIT_S = 2.0  # ... each heartbeat waits this long (a busy PC: the next one)
 AWAKE_ASK_S = 60  # a test's heartbeat asks each PC to stay awake this long (renewed every 1 s)
 WAKE_GRACE_S = 60.0  # after we come back, time for the network to answer again
 

@@ -35,6 +35,7 @@ class FakeTablets:
         self.rejoined: list[tuple[str, str, str]] = []
         self.app_alive = True  # TAB-003: the app's process (pidof)
         self.adb_gone = False  # the tablet itself is not reached (TAB-001)
+        self.tapped: list[str] = []  # GAP-242: networks tapped in Settings
 
     def app_uids(self, serial: str) -> set[int]:
         return {10123}
@@ -44,6 +45,19 @@ class FakeTablets:
 
     def random_mac(self, serial: str) -> bool:
         return False  # on its network with its own MAC (TAB-020)
+
+    last: str | None = None  # GAP-242: the network of its last test
+    tap_joins = False
+
+    def last_wifi(self, serial: str) -> str | None:
+        return self.last
+
+    def tap_saved(self, serial: str, ssid: str) -> dict[str, Any]:
+        self.tapped.append(ssid)
+        if self.tap_joins:
+            self.ssid = ssid
+            return {"joined": True, "ssid": ssid, "ip": "10.0.0.5"}
+        return {"joined": False, "why": "it was not in the Wi-Fi list on the screen"}
 
     def clear_leftovers(self, serial: str) -> None:
         self.cleared = True
@@ -205,6 +219,19 @@ def test_a_refused_start_is_tab_017(tmp_path: Path) -> None:
     assert e.value.code == "ZL-TAB-017" and "group is required" in e.value.why
 
 
+def test_a_failed_start_puts_back_the_scans_and_the_held_wifi(tmp_path: Path) -> None:
+    """2026-12-11 review: the scans stayed paused and the Wi-Fi held until Reset All."""
+    from modules.iptv.receiver.tablet import HeldWifi
+
+    fake = FakeTablets()
+    fake.refuse = True
+    t = TabletReceiver(CFG, tmp_path, EventBus(), fake, wait=lambda _s: True,  # type: ignore[arg-type]
+                       held=HeldWifi("TV", "WPA2", "secret"))  # fmt: skip
+    with pytest.raises(ZlError):
+        t.start()
+    assert fake.paused == [] and fake.held == []
+
+
 def test_an_app_behind_another_screen_is_brought_back_once(tmp_path: Path) -> None:
     """TAB-016: behind another screen the app measures on but shows no picture."""
     fake = FakeTablets()
@@ -304,9 +331,19 @@ def test_the_tablets_own_drops_go_on_the_second_and_the_cell(tmp_path: Path) -> 
     fake.records.append(rec(6))
     r._pull()
     assert r.last_1s is not None and r.last_1s["hd"] == 0
+    fake.counters = {**fake.counters, "hd": 4}
+    fake.records.append(rec(7))
+    r._pull()
+    del fake.counters["hd"]  # no socket for a moment
+    fake.records.append(rec(8))
+    r._pull()
+    fake.counters = {**fake.counters, "hd": 2}  # made again: 2 of its own since (2026-12-11)
+    fake.records.append(rec(9))
+    r._pull()
+    assert r.last_1s is not None and r.last_1s["hd"] == 2
     r.stop()
     cells = r.take_summaries()
-    assert cells[0]["receiver"]["host_drops"] == 1
+    assert cells[0]["receiver"]["host_drops"] == 1 + 4 + 2
 
 
 def test_two_seconds_in_one_pull_both_carry_the_counters(tmp_path: Path) -> None:
@@ -349,7 +386,9 @@ def test_the_held_wifi_is_kept_watched_joined_again_and_put_back(tmp_path: Path)
     fake = FakeTablets()
     bus = EventBus()
     seen: list[str] = []
+    events: list[Event] = []
     bus.subscribe(lambda e: seen.append(f"{e.code} {e.text}"))
+    bus.subscribe(events.append)
     t = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda _s: True,  # type: ignore[arg-type]
                        held=HeldWifi("TV", "WPA2", "secret"))  # fmt: skip
     t.start()
@@ -361,6 +400,8 @@ def test_the_held_wifi_is_kept_watched_joined_again_and_put_back(tmp_path: Path)
     left = [x for x in seen if x.startswith("ZL-TAB-019")]
     assert len(left) == 1 and "now on Home" in left[0] and "joining it again" in left[0]
     assert any("back on Wi-Fi TV" in x for x in seen)
+    # the Controller takes a node's info only with clears: "left" would stay open
+    assert [e.data.get("clears") for e in events if "back on Wi-Fi" in e.text] == [["ZL-TAB-019"]]
     t.stop()
     assert fake.held == [] and any("Wi-Fi setting put back" in x for x in seen)
     assert "secret" not in repr(HeldWifi("TV", "WPA2", "secret"))
@@ -417,6 +458,21 @@ def test_keep_holds_the_network_it_is_on_and_an_open_one_can_be_joined_again() -
     # the Controller names a node's event by data.device (R20261210-221153: it went under
     # t460-rx, and R-01 still blamed the router)
     assert off[0].data["device"] == "tablet-1"
+    assert fake.tapped == []  # never held anywhere: nothing to tap
+    # 2026-12-11 (user "다 해", GAP-242): Android had stopped joining the saved test network
+    # by itself; the network of its last test is tapped once in Settings
+    fake.last, fake.tapped = "TV", []
+    said.clear()
+    assert m._join_wifi("tablet-1", "A1", None) is None  # the tap did not join
+    assert fake.tapped == ["TV"]
+    off = [e for e in said if e.code == "ZL-TAB-005"]
+    assert "Tried TV (its last test's network): it was not in the Wi-Fi list" in off[0].text
+    fake.tap_joins = True
+    said.clear()
+    held = m._join_wifi("tablet-1", "A1", None)
+    assert held is not None and (held.ssid, held.security) == ("TV", "Open")
+    assert not [e for e in said if e.code == "ZL-TAB-005"]
+    assert any("joined TV again" in e.text and e.device == "tablet-1" for e in said)
 
 
 def test_a_trouble_second_keeps_the_tablets_screen_as_evidence(tmp_path: Path) -> None:
@@ -639,3 +695,25 @@ def test_a_restart_that_stop_overtakes_leaves_the_app_stopped(tmp_path: Path) ->
     paths = [p for m, p, _ in fake.calls if m == "POST"]
     assert paths[-2:] == ["/v1/receiver/start", "/v1/receiver/stop"]
     assert [e.level for e in seen if e.code == "ZL-TAB-003"] == ["warn"]  # no "could not"
+
+
+def test_a_stop_while_android_started_the_app_anew_still_puts_everything_back(
+    tmp_path: Path,
+) -> None:
+    """2026-12-11 review: Android had started the app anew (its numbering began again) and
+    the restart waits up to 30 s; a Stop then ended with that error: the last summaries
+    were not kept and the Wi-Fi hold and the paused scans stayed for Reset All."""
+    from modules.iptv.receiver.tablet import HeldWifi
+
+    fake = FakeTablets()
+    r = TabletReceiver(CFG, tmp_path, EventBus(), fake, wait=lambda s: True,  # type: ignore[arg-type]
+                       held=HeldWifi("TV", "Open"))  # fmt: skip
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)
+    fake.records = [rec(i) for i in range(1, 9)]
+    r._pull()
+    fake.records = [rec(1, rx=0, pat=0)]  # the new process: numbering from 1
+    r.stop()  # no error
+    assert r.state == "IDLE" and fake.held == [] and fake.paused == []
+    assert [p for m, p, _ in fake.calls if m == "POST"][-1] == "/v1/receiver/stop"

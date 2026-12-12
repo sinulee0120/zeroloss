@@ -1,7 +1,8 @@
 """Test-wide settings.
 
 - Players run without a window or sound (iptv 3.2, tests only).
-- Nodes never start the ISP role by themselves (tests use their own fake NICs).
+- Nodes never start the ISP role by themselves (tests use their own fake NICs), never
+  turn this PC's time sync off and never take its Wi-Fi down.
 - A test Controller never opens the real results web port 10993 (2026-10-09: a test
   run held it while the real Controller started, so its live page stayed closed).
 - A node that does not answer is never searched from this PC's real addresses
@@ -24,6 +25,9 @@ import pytest
 os.environ.setdefault("ZEROLOSS_PLAYER_HEADLESS", "1")
 os.environ["ZEROLOSS_WAN_AUTO"] = "0"  # no test node touches this PC's real NICs (07 3.2 B)
 os.environ["ZEROLOSS_NO_ROUTE_CHANGES"] = "1"  # tests never change this PC's routes
+# nor its time sync or Wi-Fi, also in the frozen nodes they start (GAP-257: they turned the
+# T460's NTP off through polkit); the guards' own tests clear it
+os.environ["ZEROLOSS_KEEP_PC_SETTINGS"] = "1"
 os.environ["ZEROLOSS_IDLE_WATCH"] = "0"  # no test Controller asks devices by itself (GAP-153)
 SESSION_ENV = "ZEROLOSS_TEST_SESSION"
 os.environ[SESSION_ENV] = uuid.uuid4().hex  # inherited by every program the tests start
@@ -39,6 +43,30 @@ def no_real_web_port() -> Iterator[None]:
     init.__defaults__ = (*before[:-1], 0)  # any free port
     yield
     init.__defaults__ = before
+
+
+def _no_os_change(argv: list[str]) -> tuple[int, str]:
+    return 1, "tests never change this PC's settings"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_real_time_sync_or_wifi() -> Iterator[None]:
+    """A node built by a test never turns this PC's time sync off (2026-12-12, receiverPC:
+    a test node held the T460's NTP off through polkit and a failed test never put it
+    back -- the clock ran 6.6 s off) and never takes its Wi-Fi down (GAP-253). Their own
+    tests pass their own ``run``."""
+    from core.blocks.spare_wifi import SpareWifi
+    from core.blocks.time_sync import TimeSyncGuard
+
+    kept = []
+    for cls in (TimeSyncGuard, SpareWifi):
+        before = cls.__init__.__defaults__
+        assert before is not None and callable(before[0])
+        cls.__init__.__defaults__ = (_no_os_change, *before[1:])
+        kept.append((cls, before))
+    yield
+    for cls, before in kept:
+        cls.__init__.__defaults__ = before
 
 
 @pytest.fixture(autouse=True)

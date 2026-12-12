@@ -87,7 +87,8 @@
 | Wi-Fi가 원래 망으로 안 돌아옴 (같은 창) | 손으로 고친 뒤 **[Fixed, check again]** | 그 PC 화면 오른쪽 위 Wi-Fi 메뉴에서 원래 망을 고르기 (또는 `nmcli connection up id 원래망이름`) |
 | 이 PC 랜카드 속도 케이스가 회색 "administrator approval was declined" | 다음 시험 때 Windows가 "변경을 허용할까요?"라고 물으면 **[예]** | 회색 케이스만 빠지고 나머지는 정상입니다 |
 | "Could not hold this PC's time sync" (SYS-012, 경고) | 그대로 진행해도 됩니다 (판정은 시계 보정을 빼고 함) | 그 리눅스 PC에서 시험 전 `sudo timedatectl set-ntp false`, 끝나고 `sudo timedatectl set-ntp true` |
-| "The sender PC has Wi-Fi on …" 팝업 (NET-025) | 원하면 송신 PC의 Wi-Fi를 끄고 [Done] — ZeroLoss는 끄지 않습니다 | 송신 PC 화면 오른쪽 위 메뉴 → Wi-Fi 끄기. 시험이 끝나면 다시 켜기 |
+| "The sender PC has Wi-Fi on …" 팝업 (NET-025) | ZeroLoss는 송신 PC가 보내는 동안 시험에 안 쓰는 Wi-Fi를 끄고, 끝나면 다시 켭니다. 이 팝업은 끄지 못했거나 다시 켜졌을 때만: 원하면 그 Wi-Fi를 끄고 [Done] | 송신 PC 화면 오른쪽 위 메뉴 → Wi-Fi 끄기. 시험이 끝나면 다시 켜기 |
+| "Wi-Fi … did not come back on" (NET-024) | 그 PC에서 Wi-Fi를 다시 켜기 | 메시지의 명령(Linux `sudo ip link set dev <카드> up`, Windows 관리자 `netsh interface set interface name="<카드>" admin=enabled`) 또는 Reset All |
 | 무선 밴드 목록이 비거나 "Scan failed" | 줄 밑에 적힌 이유대로 (예: older ZeroLoss → [Update PCs]) 한 뒤 **[Scan]** | SSID를 몰라도 됨: 그 PC를 시험할 Wi-Fi에 손으로 붙이면 그 망으로 잽니다 |
 | 송신 PC가 늦게 보냄 (보라 "sender trouble", SND-025) | 시험 중에는 송신 PC에서 다른 무거운 일(영상 변환, 업데이트, 큰 복사)을 하지 않기 | 송신 PC가 뜨거우면(90 °C 넘음) 운영체제가 CPU를 잠깐씩 쉬게 해 송신이 멈춤(senderPC 2026-10-23: intel_powerclamp) — 통풍, 덮개 열기. 쓰지 않는 Wi-Fi는 끄기 권장(팝업 안내) |
 | 모든 PC 설정을 원래대로 돌리고 싶음 | 시험이 끝난 뒤 **[Reset All]** (시험 중엔 회색: 먼저 Stop) | 응답 없는 PC는 그 PC를 다시 켠 뒤 [Reset All] |

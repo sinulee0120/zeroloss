@@ -46,9 +46,14 @@ class Running:
 class DesktopLink:
     def __init__(self, port: int, factories: dict[tuple[str, str], Callable[..., Any]],
                  work_dir: Path, clock: Callable[[], float] = time.monotonic,
-                 desktop_id: str | None = None) -> None:  # fmt: skip
+                 desktop_id: str | None = None,
+                 reload: Callable[[], dict[tuple[str, str], Callable[..., Any]]] | None = None,
+                 ) -> None:  # fmt: skip
         self.port = port
         self.factories = factories  # (module, kind) -> make(config, work_dir, procs, on_event)
+        # GAP-264: the modules as installed now (an update may finish after this Desktop
+        # started), read again when a job asks for a player this Desktop does not have
+        self._reload = reload
         self.work_dir = work_dir
         self.desktop_id = desktop_id or str(uuid.uuid4())
         self._clock = clock
@@ -155,6 +160,15 @@ class DesktopLink:
                 run.events.append({"code": code, "level": level, "text": text})
 
         make = self.factories.get(key)
+        if make is None and self._reload is not None:
+            # GAP-264 (R20261212-175251): after an update the Desktop started again while
+            # the iptv module was still being installed; it had no player for the whole test
+            try:
+                self.factories = self._reload()
+            except Exception as e:
+                run.events.append({"code": "ZL-SYS-008", "level": "warn",
+                                   "text": f"modules could not be read again: {e!r}"})  # fmt: skip
+            make = self.factories.get(key)
         if make is None:
             run.failed = f"this Agent Desktop has no {key[1]} for module {key[0]}"
             run.events.append({"code": "ZL-RCV-019", "level": "error", "text": run.failed})

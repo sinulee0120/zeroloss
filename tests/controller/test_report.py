@@ -43,6 +43,17 @@ def test_the_report_graph_has_axes_and_the_clock() -> None:
     assert '<div id="fine" class="fine">' in html and "function fineDraw(" in SCRIPT  # GAP-147
 
 
+def test_an_hour_file_wakes_only_its_own_waiters() -> None:
+    """GAP-251 (R20261212-111543): a 1-hour range read "6 buckets of 10 s": the small
+    second hour file came in first and ran every waiter, hour 0 not loaded yet."""
+    from controller.report_page import SCRIPT
+
+    assert "var loaded={},waiting={};" in SCRIPT
+    assert "var w=waiting[h]||[];delete waiting[h];" in SCRIPT
+    assert "waiting.splice(0)" not in SCRIPT
+    assert "if(waiting[h]){waiting[h].push(then);return;}" in SCRIPT  # one request an hour
+
+
 def test_a_piece_after_the_end_that_was_never_judged_is_not_a_box(tmp_path: Path) -> None:
     """2026-10-09 user: the list ended with a grey box "no reason recorded": a 1 s
     summary after the planned end, never judged."""
@@ -111,6 +122,28 @@ def test_a_burst_carries_what_this_pc_counted(tmp_path: Path) -> None:
     assert bursts["quiet|1"]["count"] == 0
 
 
+def test_the_second_the_sender_stopped_in_is_no_burst(tmp_path: Path) -> None:
+    """2026-12-12 (R20261212-104150): "5 burst(s), 4 packet(s) lost in them", the fifth the
+    stop's last second with no packets (lost 0), "lost before it (air, router or sender)"."""
+    import json as _json
+
+    from controller.report_page import page_data
+
+    raw = tmp_path / "raw" / "rx"
+    raw.mkdir(parents=True)
+    lines = [{"type": "s", "e": e, "ch": 1, "rx": 950, "lost": 0} for e in range(20)]
+    lines[5] = {**lines[5], "lost": 1}
+    lines[19] = {**lines[19], "rx": 0}
+    (raw / "R1_h000.jsonl").write_text("".join(_json.dumps(x) + "\n" for x in lines), "utf-8")
+    (tmp_path / "timeline.json").write_text('{"rx|1": 10.0}', "utf-8")
+    stop = {"code": "ZL-INFO", "level": "info", "text": "run: RUNNING -> STOPPING", "run_s": 28.5}
+    (tmp_path / "events.log").write_text(_json.dumps(stop) + "\n", "utf-8")
+    b = page_data(tmp_path, {"devices": []})["bursts"]["rx|1"]
+    assert b["count"] == 1 and b["lost"] == 1
+    (tmp_path / "events.log").write_text("", "utf-8")  # no stop known: it counts as before
+    assert page_data(tmp_path, {"devices": []})["bursts"]["rx|1"]["count"] == 2
+
+
 def test_the_report_says_how_the_stream_got_through_the_router() -> None:
     """2026-11-27 R20261127-011120 went primed (no multicast through the router); the
     report never said so. Its saved summary (no ``path_note`` yet) and a new one."""
@@ -168,3 +201,30 @@ def test_earlier_runs_for_r11(tmp_path: Path) -> None:
                       "measured_s": 1800.0, "wireless": ["tab"], "lost": 0}  # fmt: skip
     assert got[1]["wireless"] == ["pc", "tab"] and got[1]["lost"] == 11  # the Wireless PC's too
     assert earlier_runs(tmp_path, None) == [] and earlier_runs(tmp_path, "nonsense") == []
+
+
+def test_the_page_links_only_the_evidence_files_that_came(tmp_path: Path) -> None:
+    """2026-12-11 review: a packet clip the records fetch did not bring was still linked
+    (pictures and videos were checked); the page sent a person to a missing file."""
+    import json
+
+    from controller.report_page import evidence_list
+
+    raw = tmp_path / "raw" / "rx"
+    raw.mkdir(parents=True)
+    (raw / "R_ev_e00010_ch2.json").write_text(json.dumps(
+        {"e": 10, "ch": 2, "pcap": "a.pcap", "picture": "a.png"}), encoding="utf-8")  # fmt: skip
+    (raw / "R_ev_e00020_ch2.json").write_text(json.dumps({"e": 20, "ch": 2, "pcap": "b.pcap"}),
+                                              encoding="utf-8")  # fmt: skip
+    (raw / "b.pcap").write_bytes(b"x")
+    got = evidence_list(tmp_path, {"rx|2": 30.0})
+    assert [(x["t"], x["pcap"], x["picture"]) for x in got] == [
+        (40.0, None, None), (50.0, "raw/rx/b.pcap", None)]  # fmt: skip
+
+
+def test_an_evidence_second_that_began_a_long_burst_says_the_burst() -> None:
+    """GAP-260 (R20261212-151231): a tablet's 12 s stall read "lost 1" in Evidence."""
+    from controller.report_page import SCRIPT
+
+    assert "function inBurst(x)" in SCRIPT and "s burst from here: " in SCRIPT
+    assert "r[1]>1&&x.t>=r[0]-1.5&&x.t<r[0]+r[1]+0.5" in SCRIPT  # longer than a second

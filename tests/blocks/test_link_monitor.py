@@ -6,6 +6,9 @@ from __future__ import annotations
 import random
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from core.blocks.link_monitor import Link, LinkWatch, Wifi, band_of, parse_iw, read_links
 
@@ -291,3 +294,28 @@ def test_a_wifi_rate_that_moves_is_not_a_speed_change() -> None:
     w.update([Link("eth0", "192.168.1.2", True, 1000, "full", 0)])
     (c,) = w.update([Link("eth0", "192.168.1.2", True, 100, "full", 0)])
     assert c.kind == "speed"
+
+
+def test_without_iw_the_signal_comes_from_the_kernels_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-12: no ``iw`` on the sender ProBook (nothing installs it): its Wi-Fi read as
+    "not connected" in every run and NET-025 (the sender's Wi-Fi is on) never came."""
+    import subprocess
+
+    from core.blocks import link_monitor
+
+    def missing(*_a: Any, **_k: Any) -> Any:
+        raise FileNotFoundError("iw")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    proc = tmp_path / "wireless"
+    proc.write_text(
+        "Inter-| sta-|   Quality        |   Discarded packets\n"
+        " face | tus | link level noise |  nwid  crypt   frag\n"
+        "  wlo1: 0000   54.  -56.  -256        0      0      0\n"
+        "  wlx1: 0000    0.    0.  -256        0      0      0\n"
+    )
+    assert link_monitor.read_wifi("wlo1", proc) == Wifi(rssi_dbm=-56.0)
+    assert link_monitor.read_wifi("wlx1", proc) is None  # not connected
+    assert link_monitor.read_wifi("wlan9", proc) is None

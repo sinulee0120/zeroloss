@@ -223,3 +223,54 @@ def test_a_clips_work_rests_by_time_whatever_the_cpu(monkeypatch: pytest.MonkeyP
         ev._breathe(i)
     assert rests == [ev.REST_S] * 4  # every 2 ms of work
     assert ev.WORK_S <= 0.002 and ev.REST_S >= ev.WORK_S
+
+
+def test_a_pause_let_go_at_once_is_said_as_held_by_the_card_or_the_router() -> None:
+    """2026-12-11 (R20261211-200116, air capture on t460-rx; user "패턴만 알림"): ~20 ms of
+    nothing, then ~70 packets within 2 ms, one short; the router had sent on all along.
+    The clip alone cannot tell the card from the router holding it: said, not judged."""
+    us = 1000
+    pk = [(rtp(s), s * 300 * us) for s in range(1000)]  # 3,333 a second, evenly
+    t = pk[-1][1] + 20_000 * us  # 20 ms of nothing; 1000 never comes
+    pk += [(rtp(s), t + (s - 1001) * 25 * us) for s in range(1001, 1068)]  # 67 in 1.7 ms
+    t = pk[-1][1]
+    pk += [(rtp(s), t + (s - 1067) * 300 * us) for s in range(1068, 1500)]
+    r = ev.reading(pk, mark_ns=0)
+    assert r is not None and [m["seq"] for m in r["missing"]] == [1000]
+    m = r["missing"][0]
+    assert m["held"] and m["released"] and m["after"] == 68  # and the next steady one
+    assert "then 68 packets within 2 ms" in r["text"] and "1 packet(s) short" in r["text"]
+    assert "an air capture tells which" in r["text"] and "radio retries" not in r["text"]
+    slow = pk[:1000] + [(rtp(s), pk[999][1] + 20_000 * us + (s - 1001) * 300 * us)
+                        for s in range(1001, 1500)]  # fmt: skip
+    m = ev.reading(slow, mark_ns=0)["missing"][0]  # type: ignore[index]
+    assert m["held"] and not m["released"]  # the stream went on as it came: not let go
+
+
+def test_the_evidence_ffmpeg_takes_two_threads_at_most(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-12 (R20261212-005704): a UHD evidence picture's ffmpeg took 468% of the T460
+    (nice does not keep it off idle cores) and the run was "not trustworthy" (PC busy)."""
+    from core.blocks import process_runner
+
+    seen: list[list[str]] = []
+
+    class Runner:
+        def __init__(self, name: str, argv: list[str], *_a: Any) -> None:
+            seen.append(argv)
+
+        def start(self) -> None:
+            pass
+
+        def poll(self) -> Any:
+            return None
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(process_runner, "ProcessRunner", Runner)
+    ev.ffmpeg_render(tmp_path, "ffmpeg")(tmp_path / "a.ts", tmp_path / "a.jpg", 9.0)
+    argv = seen[0]
+    i = argv.index("-threads")
+    assert argv[i + 1] == "2" and argv.index("-filter_threads") < argv.index("-i")

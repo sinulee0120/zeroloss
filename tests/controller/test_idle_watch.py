@@ -274,3 +274,66 @@ def test_a_tablets_event_goes_under_the_tablet_not_its_pc(svc: ControllerService
         "rx|ZL-TAB-019",
         "rx|ZL-RCV-008",
     ]
+
+
+def test_the_senders_wifi_turned_off_for_the_test_is_said(svc: ControllerService) -> None:
+    """GAP-259 (R20261212-151231): the sender's "Wi-Fi wlo1 turned off while this PC sends"
+    (info, GAP-253) never reached the run's events; other info stays on the node."""
+    import types
+
+    from controller.run import DeviceWatch
+
+    got: list[str] = []
+    svc.run.bus.subscribe(lambda e: got.append(e.text))
+    dev = svc.devices.get("rx")
+    w = DeviceWatch(dev, NodeClient("127.0.0.1", 1, "b", dev.name))
+    run = svc.run
+    plan, run._plan = run._plan, types.SimpleNamespace(sender="snd", tablets={})
+    try:
+        run._forward_events(w, [
+            {"code": "ZL-INFO", "level": "info", "text": "Wi-Fi wlo1 turned off while this PC "
+             "sends", "data": {"spare_wifi": "wlo1"}},
+            {"code": "ZL-INFO", "level": "info", "text": "something else", "data": {}},
+        ])  # fmt: skip
+    finally:
+        run._plan = plan
+    assert any(t.startswith("Wi-Fi wlo1 turned off") for t in got)
+    assert "something else" not in got
+
+
+def test_the_senders_events_from_its_stop_are_read_after_every_stop() -> None:
+    """GAP-262 (R20261212-160502): the sender's "Wi-Fi wlo1 back on" comes with its stop;
+    the last heartbeat after the stop was read only for an always-on broadcast."""
+    import inspect
+
+    from controller.run import RunController
+
+    src = inspect.getsource(RunController._finish)
+    assert (
+        "if self._plan is not None:\n" in src and "always_on and not safe and self._plan" not in src
+    )
+
+
+def test_a_player_that_did_not_start_fails_the_start(svc: ControllerService) -> None:
+    """GAP-268 (2026-12-12 user, "시작 실패로 멈춤"): R20261212-175251 ran 30 minutes with
+    the T460's Desktop missing its iptv player; an RCV-019 while starting fails it."""
+    import types
+
+    from controller.precheck import DeviceError
+    from controller.run import DeviceWatch, RunState
+
+    dev = svc.devices.get("rx")
+    w = DeviceWatch(dev, NodeClient("127.0.0.1", 1, "b", dev.name))
+    run = svc.run
+    plan, run._plan = run._plan, types.SimpleNamespace(sender="snd", tablets={})
+    state, run.state = run.state, RunState.PREPARING
+    try:
+        run._fail_without_player({"rx"})  # nothing yet
+        why = "this Agent Desktop has no player for module iptv"
+        run._forward_events(w, [{"code": "ZL-RCV-019", "level": "error", "text": why, "data": {}}])
+        with pytest.raises(DeviceError) as e:
+            run._fail_without_player({"rx", "tablet-1"})
+        assert e.value.code == "ZL-RCV-019" and e.value.device == "rx"
+        assert "no player for module iptv" in e.value.why
+    finally:
+        run._plan, run.state = plan, state

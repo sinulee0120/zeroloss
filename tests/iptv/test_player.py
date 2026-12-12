@@ -337,9 +337,14 @@ def test_no_packets_no_restart_count_and_back_again(tmp_path: Path) -> None:
     """GAP-181 (09 RCV-020): the router went off and on; 80 s without packets made three
     restarts and left the player stopped although the stream came back."""
     events: list[str] = []
+    said: list[Any] = []
+
+    def heard(code: str, *a: Any) -> None:
+        events.append(code)
+        said.append(a[2] if len(a) > 2 else None)
+
     c = Clock()
-    p = VlcPlayer(PlayerConfig("rtp://@x:1", tmp_path), lambda code, *a: events.append(code),
-                  clock=c)  # fmt: skip
+    p = VlcPlayer(PlayerConfig("rtp://@x:1", tmp_path), heard, clock=c)
     launched: list[int] = []
     p._launch = lambda: launched.append(1)  # type: ignore[method-assign]
     p._end_process = lambda: None  # type: ignore[method-assign]
@@ -362,6 +367,7 @@ def test_no_packets_no_restart_count_and_back_again(tmp_path: Path) -> None:
     p.data_flowing(False)
     p.data_flowing(True)  # packets are back: started again, the count from zero
     assert not p._r.gave_up and events[-1] == "ZL-INFO"
+    assert said[-1] == {"clears": ["ZL-RCV-020"]}  # "left stopped" closes (2026-12-11)
     p._restart()
     assert len(p._restart_times) == 1 and not p._r.gave_up
     p.data_flowing(True)  # no change: nothing happens

@@ -69,3 +69,21 @@ def test_nothing_to_do_without_records_or_report(tmp_path: Path) -> None:
         f.unlink()
     assert reanalyze(d, REPO / "modules") is False
     assert reanalyze(tmp_path / "missing", REPO / "modules") is False
+
+
+def test_the_clip_readings_go_to_the_records_pass(tmp_path: Path) -> None:
+    """2026-12-11 (R-22's held-and-let-go note): each evidence clip's reading, by device."""
+    import json
+
+    from controller.analysis import clips_of
+
+    rx = tmp_path / "raw" / "rx"
+    rx.mkdir(parents=True)
+    miss = [{"seq": 5, "count": 1, "released": True}]
+    (rx / "R_ev_e00010_ch2.json").write_text(
+        json.dumps({"e": 10, "ch": 2, "reading": {"missing": miss}}), encoding="utf-8"
+    )
+    (rx / "R_ev_e00020_ch2.json").write_text(json.dumps({"e": 20, "ch": 2}), encoding="utf-8")
+    (rx / "R_ev_e00030_ch2.json").write_text("not json", encoding="utf-8")
+    assert clips_of(tmp_path / "raw") == [{"device": "rx", "ch": 2, "e": 10, "missing": miss}]
+    assert clips_of(tmp_path / "none") == []

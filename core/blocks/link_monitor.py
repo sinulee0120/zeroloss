@@ -116,7 +116,7 @@ def parse_iw(link_out: str, info_out: str) -> Wifi | None:
     )
 
 
-def read_wifi(nic: str) -> Wifi | None:
+def read_wifi(nic: str, proc: Path = Path("/proc/net/wireless")) -> Wifi | None:
     try:
         link = subprocess.run(
             ["iw", "dev", nic, "link"], capture_output=True, text=True, timeout=IW_TIMEOUT_S
@@ -124,6 +124,12 @@ def read_wifi(nic: str) -> Wifi | None:
         info = subprocess.run(
             ["iw", "dev", nic, "info"], capture_output=True, text=True, timeout=IW_TIMEOUT_S
         ).stdout
+    except FileNotFoundError:
+        # 2026-12-12: no ``iw`` on the sender ProBook (nothing installs it), so its Wi-Fi
+        # read as "not connected" in every run and NET-025 never came. The kernel's own
+        # table still has the signal: a dBm level (below 0) is a connected card
+        rssi = wireless_rssi(proc).get(nic)
+        return Wifi(rssi_dbm=rssi) if rssi is not None and rssi < 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
     return parse_iw(link, info)

@@ -29,6 +29,7 @@ class Timedate:
 
 @pytest.fixture(autouse=True)
 def timedatectl_here(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ZEROLOSS_KEEP_PC_SETTINGS", raising=False)  # this guard is tested
     monkeypatch.setattr("core.blocks.time_sync.shutil.which", lambda name: "/usr/bin/" + name)
 
 
@@ -74,3 +75,36 @@ def test_the_screens_button_turns_time_sync_on_between_tests(tmp_path: Path) -> 
     assert not (tmp_path / "held.json").exists()  # not this guard's: a test still puts back
     refused = Timedate(ntp=False, allowed=False)
     assert not guard(tmp_path, refused).turn_on()["ok"]
+
+
+def test_written_down_before_it_is_turned_off(tmp_path: Path) -> None:
+    """GAP-257 (2026-12-12): the T460's NTP was found off with no record, so no release
+    would ever turn it on. The record comes first; a refusal takes it away again."""
+    t = Timedate()
+    g = guard(tmp_path, t)
+    seen: list[bool] = []
+
+    def run(argv: list[str]) -> tuple[int, str]:
+        if argv[1] == "set-ntp" and argv[-1] == "false":
+            seen.append((tmp_path / "held.json").exists())
+        return t(argv)
+
+    g.run = run
+    assert g.hold() is None and seen == [True] and not t.ntp
+    assert g.release()["ok"] and t.ntp and not (tmp_path / "held.json").exists()
+    refused = guard(tmp_path, Timedate(allowed=False))
+    assert refused.hold() and not (tmp_path / "held.json").exists()
+
+
+def test_a_slow_turn_off_that_did_happen_is_still_held(tmp_path: Path) -> None:
+    """GAP-257: set-ntp false ran past the time limit (rc 1) on a busy PC while timedated
+    still turned NTP off; the record stays, so release turns it on again."""
+    t = Timedate()
+
+    def slow(argv: list[str]) -> tuple[int, str]:
+        got = t(argv)
+        return (1, "timed out") if argv[1] == "set-ntp" and argv[-1] == "false" else got
+
+    g = TimeSyncGuard(tmp_path / "held.json", slow, platform="linux")
+    assert g.hold() is None and not t.ntp and (tmp_path / "held.json").exists()
+    assert g.release()["ok"] and t.ntp

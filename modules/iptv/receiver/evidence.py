@@ -55,6 +55,11 @@ BAD_PLAYBACK = ("glitch", "freeze", "drop")
 LINKTYPE_IPV4 = 228
 
 Render = Callable[[Path, Path, float], None]  # (ts file, jpg, seconds into the clip)
+# 2026-12-12 (R20261212-005704): a UHD evidence picture's ffmpeg took 468% of the T460 (nice
+# 19 does not keep it off idle cores); with the desktop's update-manager the PC was "busy"
+# (SYS-003, RCV-016) and the run "not trustworthy" from the tool's own evidence work. At
+# most this many threads, decoding and filtering
+EVIDENCE_THREADS = ["-threads", "2", "-filter_threads", "1"]
 
 
 def trouble(rec: dict[str, Any]) -> list[str]:
@@ -72,6 +77,13 @@ def trouble(rec: dict[str, Any]) -> list[str]:
 
 
 HELD_FACTOR = 3.0  # a pause this many times the usual time between arrivals
+# 2026-12-11 (R20261211-200116, air capture on t460-rx): after each ~20 ms pause about 70
+# packets came within 2 ms, the whole pause's worth at once, one packet short; the router
+# had sent on all along. A held stream let go at once: by the receiver's card or by the
+# router, the clip cannot tell which (user: "패턴만 알림")
+RELEASE_MS = 2.0  # the arrivals this soon after the pause ends
+RELEASE_SHARE = 0.5  # at least this share of the packets the pause should have had
+RELEASE_MIN = 10  # and at least this many
 
 
 WORK_S = 0.002  # a clip's work goes on at most this long ...
@@ -131,7 +143,9 @@ def reading(packets: list[tuple[bytes, int]], mark_ns: int) -> dict[str, Any] | 
     gaps: list[tuple[int, set[int], dict[str, Any]]] = []
     top, t_top = seqs[0]
     dups = back = 0
-    for s1, t1 in seqs[1:]:
+    span = (seqs[-1][1] - seqs[0][1]) / 1e9
+    rate = (len(seqs) - 1) / span if span > 0 else 0.0  # packets a second in the clip
+    for i, (s1, t1) in enumerate(seqs[1:], 1):
         d = (s1 - top) & 0xFFFF
         if s1 in seen:
             dups += 1
@@ -142,9 +156,14 @@ def reading(packets: list[tuple[bytes, int]], mark_ns: int) -> dict[str, Any] | 
         else:
             if d > 1:
                 gap = (t1 - t_top) / 1e6
-                gaps.append(((top + 1) & 0xFFFF, {(top + i) & 0xFFFF for i in range(1, d)},
+                came = _came_within(seqs, i, int(RELEASE_MS * 1e6))
+                owed = rate * gap / 1000
+                gaps.append(((top + 1) & 0xFFFF, {(top + k) & 0xFFFF for k in range(1, d)},
                              {"at_s": round((t_top - mark_ns) / NS, 3), "gap_ms": round(gap, 2),
-                              "held": bool(usual and gap >= HELD_FACTOR * usual)}))  # fmt: skip
+                              "held": bool(usual and gap >= HELD_FACTOR * usual),
+                              "after": came,
+                              "released": bool(owed >= RELEASE_MIN
+                                               and came >= RELEASE_SHARE * owed)}))  # fmt: skip
             top, t_top = s1, t1
         seen.add(s1)
     missing: list[dict[str, Any]] = []
@@ -156,7 +175,13 @@ def reading(packets: list[tuple[bytes, int]], mark_ns: int) -> dict[str, Any] | 
         n = f"RTP {m['seq']}" + (
             f"-{(int(m['seq']) + int(m['count']) - 1) & 0xFFFF}" if m["count"] > 1 else ""
         )
-        if m["held"]:
+        if m["held"] and m["released"]:
+            lines.append(f"{n} never came: nothing arrived for {m['gap_ms']:g} ms, then "
+                         f"{m['after']} packets within {RELEASE_MS:g} ms, the pause's worth at "
+                         f"once: the stream was held and let go {m['count']} packet(s) short. The "
+                         "receiver's Wi-Fi card or the router held it; an air capture tells "
+                         "which (the router sending on meanwhile: the card).")  # fmt: skip
+        elif m["held"]:
             lines.append(f"{n} never came: nothing arrived for {m['gap_ms']:g} ms (usually "
                          f"{usual:.1f} ms between arrivals), then the next one. The link held "
                          "and gave up on it (radio retries).")  # fmt: skip
@@ -174,6 +199,16 @@ def reading(packets: list[tuple[bytes, int]], mark_ns: int) -> dict[str, Any] | 
         "duplicates": dups,
         "text": " ".join(lines) or "Every RTP packet in the clip came.",
     }
+
+
+def _came_within(seqs: list[tuple[int, int]], i: int, ns: int) -> int:
+    """How many arrivals from ``seqs[i]`` on came within ``ns`` of it."""
+    n, t0 = 0, seqs[i][1]
+    for _, t in seqs[i:]:
+        if t - t0 > ns:
+            break
+        n += 1
+    return n
 
 
 def _runs(nums: set[int], start: int) -> list[tuple[int, int]]:
@@ -390,8 +425,8 @@ def ffmpeg_render(procs_dir: Path, ffmpeg: str = "ffmpeg", seconds: float = 4.0,
     def render(ts: Path, jpg: Path, at_s: float) -> None:
         start = max(0.0, at_s - before)
         vf = f"fps={16 / seconds:g},{crop + ',' if crop else ''}scale=960:-2,tile=4x4:padding=4"
-        argv = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.2f}",
-                "-i", str(ts), "-t", f"{seconds:g}", "-vf", vf,
+        argv = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *EVIDENCE_THREADS,
+                "-ss", f"{start:.2f}", "-i", str(ts), "-t", f"{seconds:g}", "-vf", vf,
                 "-frames:v", "1", "-q:v", "3", str(jpg)]  # fmt: skip
         if sys.platform.startswith("linux"):
             argv = ["nice", "-n", "19", *argv]  # the measuring comes first
@@ -467,7 +502,7 @@ def screen_render(procs_dir: Path, ffmpeg: str, crop: str, length_s: float = 0.0
     from core.blocks.process_runner import NO_WINDOW
 
     def freezes(vf: str, video: Path) -> list[tuple[float, float]] | None:
-        argv = [ffmpeg, "-hide_banner", "-nostats", "-i", str(video), "-vf",
+        argv = [ffmpeg, "-hide_banner", "-nostats", *EVIDENCE_THREADS, "-i", str(video), "-vf",
                 f"{vf},freezedetect=n={FREEZE_NOISE_DB}dB:d={FREEZE_MIN_S}", "-map", "0:v",
                 "-f", "null", "-"]  # fmt: skip
         if sys.platform.startswith("linux"):

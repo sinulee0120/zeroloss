@@ -493,6 +493,7 @@ def _serve(args: argparse.Namespace) -> int:
 
         if win_service.run(name, svc.start, svc.stop):
             return 0
+    _stop_on_sigterm()
     svc.start()
     print(f"{utc_now()} ZeroLoss {args.role} running (build {svc_build(svc)}). Ctrl+C stops it.",
           flush=True)  # fmt: skip
@@ -501,13 +502,29 @@ def _serve(args: argparse.Namespace) -> int:
         while not quit_requested.wait(1.0):
             pass
     except KeyboardInterrupt:
-        print(f"{utc_now()} stopping: Ctrl+C or the console closed", flush=True)
+        print(f"{utc_now()} stopping: Ctrl+C, SIGTERM or the console closed", flush=True)
     else:
         print(f"{utc_now()} stopping: asked to quit while idle", flush=True)
     finally:
         svc.stop()
         print(f"{utc_now()} stopped", flush=True)
     return 0
+
+
+def _on_sigterm(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt  # the same way out as Ctrl+C: svc.stop() puts things back
+
+
+def _stop_on_sigterm() -> None:
+    """GAP-258 (2026-12-12 receiverPC): `systemctl stop`, a package update or removal sends
+    SIGTERM, and Python's default ended the node at once -- no stop, so the time sync it
+    held, the sender's Wi-Fi it took down (GAP-253), the routes and the sleep hold were
+    not put back. A SIGTERM now takes the Ctrl+C path."""
+    import signal
+    import threading
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 def _read_plan(cli: Cli, path: Path) -> dict[str, Any] | int:

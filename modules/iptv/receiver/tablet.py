@@ -176,6 +176,10 @@ class TabletReceiver:
             self.tablets.clear_leftovers(c.serial)
             self._start_receiving()  # records from before this start stay out
         except TabletError as e:
+            # 2026-12-11 review: a start that failed after the scans were paused and the
+            # Wi-Fi held left both so until Reset All (the module keeps no failed tablet,
+            # so the stop never came to it)
+            self._put_back()
             raise _start_error(c, e) from e
         try:
             self._uids = self.tablets.app_uids(c.serial)
@@ -218,6 +222,11 @@ class TabletReceiver:
             self._event("ZL-INFO", "info", f"{self.cfg.device}: to have it joined again "
                         f"if it leaves, {again}")  # fmt: skip
 
+    def _put_back(self) -> None:
+        for step in (self._resume_scans, self._release_wifi):
+            with contextlib.suppress(TabletError):  # Reset All tries again
+                step()
+
     def _release_wifi(self) -> None:
         for r in self.tablets.release_wifi(self.cfg.serial):
             if r["ok"]:
@@ -259,6 +268,13 @@ class TabletReceiver:
         try:
             self._pull()  # the last seconds the app closed
             self.tablets.call(self.cfg.serial, "POST", "/v1/receiver/stop")
+        except _AppStartedAgain:
+            # 2026-12-11 review: Android had started the app anew and the restart waits up
+            # to APP_RESTART_EVERY_S; this ended the stop, so the last summaries were not
+            # kept and the Wi-Fi hold and the paused scans were left for Reset All. Its
+            # last seconds are not this run's numbering: the app is only told to stop
+            with contextlib.suppress(TabletError):
+                self.tablets.call(self.cfg.serial, "POST", "/v1/receiver/stop")
         except TabletError as e:
             self._event("ZL-TAB-017", "warn", f"{self.cfg.device}: stop on the tablet: {e.why}")
         self._resume_scans()
@@ -417,7 +433,10 @@ class TabletReceiver:
         if on == held.ssid:
             if self._off is not None:
                 self._off = None
-                self._event("ZL-INFO", "info", f"{self.cfg.device}: back on Wi-Fi {held.ssid}")
+                # 2026-12-11 review: an info without clears never reaches the Controller
+                # (as GAP-190), so "left Wi-Fi" stayed open on the Problems board
+                self._event("ZL-INFO", "info", f"{self.cfg.device}: back on Wi-Fi {held.ssid}",
+                            clears=["ZL-TAB-019"])  # fmt: skip
             return
         if self._off is None:
             self._off = on or "no network"
@@ -439,9 +458,14 @@ class TabletReceiver:
         if self._counted is not None and self.measuring:
             for key in COUNTER_KEYS:  # written even when 0: measured, not missing (02 7)
                 if key in now and key in self._counted:
-                    up = max(0, now[key] - self._counted[key])
+                    # 2026-12-11 review: a counter that went down started over from 0 (a
+                    # new socket, the card brought up again): what it holds now is new,
+                    # it was counted as nothing
+                    was = self._counted[key]
+                    up = now[key] - was if now[key] >= was else now[key]
                     self._rise[key] = self._rise.get(key, 0) + up
-        self._counted = now
+        # a counter missing from one read (no socket for a moment) keeps its last value
+        self._counted = {**(self._counted or {}), **now}
 
     def _window_from_measuring(self, rec: dict[str, Any]) -> None:
         """``dpw`` over measured seconds only (2026-11-27 R20261127-011120: the app's

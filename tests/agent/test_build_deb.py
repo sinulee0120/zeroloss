@@ -228,6 +228,11 @@ def test_frozen_desktop_connects_and_loads_the_player(deb: Path, tmp_path: Path)
     finally:
         client.close()
         proc.terminate()
-        out = proc.communicate(timeout=15)[0]
-        node.stop()
-    assert b"Traceback" not in out, out[-2000:]
+        try:  # the watcher ends its Desktop child too (GAP-255)
+            out = proc.communicate(timeout=15)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out = b"the Desktop did not end within 15 s of SIGTERM"
+        finally:
+            node.stop()  # 2026-12-12: a timeout here left the node's `iw event` running
+    assert b"Traceback" not in out and b"did not end" not in out, out[-2000:]
