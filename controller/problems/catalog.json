@@ -977,6 +977,11 @@
    "why": "The router took the sender's WAN address, but it also uses that address range on another side of its own, so nothing reached the sender through it. The sender moves to its next range and the router asks for a new address.",
    "fix": "Nothing to do: it moves by itself. If it does not answer within a few minutes, unplug and plug the router WAN cable."
   },
+  "ZL-SND-029": {
+   "what": "The sender PC sent a second a little late (no loss)",
+   "why": "The even-spacing sender on the sender PC was held up 2 ms or more in one second, below what can make a receiver lose anything. The line says what held it: the OS send call, another task on its CPU, the kernel not giving way, a late timer or interrupt work.",
+   "fix": "Nothing to do during the test. If it comes often, send the logs (Export diagnostics): it shows what on the sender PC should be moved off the sending CPUs."
+  },
   "ZL-TAB-019": {
    "what": "A tablet left the Wi-Fi it was kept on",
    "why": "Android moved the tablet to another saved network (a TV network has no internet, so Android may drop it and not go back by itself). The seconds away count as that tablet's loss.",

@@ -146,6 +146,31 @@ def test_playback_problem_with_clean_packets() -> None:
     assert "R-08" in missing(off)
 
 
+def test_packets_out_of_order_are_the_routers_error() -> None:
+    """GAP-271 (R20261213-002610 t460-rx e440: 9 packets out of order, none lost, the
+    player dropped 3 frames; user 2026-12-13 "실제 에러니까", "확실히 알려줘야해"): R-30
+    names the router plainly, and the drop is not R-08's (receiver side)."""
+    lines = secs({}, pb="ok")
+    lines[440] = {**lines[440], "pb": "drop", "reo": 9}
+    lines[520] = {**lines[520], "reo": 4}
+    r = analyze({"summaries": {}, "events": [], "seconds": {"t460-rx|2": lines},
+                 "offsets": {"t460-rx|2": 0.0}})  # fmt: skip
+    assert "R-08" not in rules(r)
+    f = next(f for f in r["findings"] if f["rule"] == "R-30")
+    assert f["category"] == "Router" and f["at_s"] == 440
+    assert f["text"].startswith("The router did not deliver the stream in order: 13 packet(s)")
+    assert (
+        "t460-rx 13 in 2 s" in f["text"]
+        and "showed damage, dropped or froze in 1 of those" in f["text"]
+    )
+    assert "this is a router error" in f["text"]
+    lines[440] = {**lines[440], "reo": 0}
+    lines[520] = {**lines[520], "reo": 0}
+    r = analyze({"summaries": {}, "events": [], "seconds": {"t460-rx|2": lines},
+                 "offsets": {"t460-rx|2": 0.0}})  # fmt: skip
+    assert "R-08" in rules(r) and "R-30" not in rules(r)
+
+
 @pytest.mark.parametrize(("every", "hit"), [(90, True), (260, False), (125, False)])
 def test_periodic_loss_that_is_not_igmp(every: int, hit: bool) -> None:
     lost = {every * k + 5: 2 for k in range(1, 5)}
@@ -223,6 +248,10 @@ def test_one_wifi_receiver_stalls_while_the_others_get_everything() -> None:
     assert "stalled at the same time" in f["text"] and f["devices"] == ["tab1", "tab2"]
     lossy = {**seconds, "pc|2": [{**x, "lost": 5 if x["e"] == 312 else 0} for x in fine]}
     assert "R-27" not in rules(analyze({**data, "seconds": lossy}))  # the PC lost too
+    # GAP-272 (R20261213-005845): the PC's one lost packet then is its own, not shared
+    one = {**seconds, "pc|2": [{**x, "lost": 1 if x["e"] == 312 else 0} for x in fine]}
+    f = next(x for x in analyze({**data, "seconds": one})["findings"] if x["rule"] == "R-27")
+    assert f["devices"] == ["tab1"] and "tab2 got every packet" in f["text"]
     gone = stall_seconds(range(308, 316), 317, 28825)
     for e in range(308, 316):
         gone[e] = {**gone[e], "rssi": None}  # off the Wi-Fi: not this

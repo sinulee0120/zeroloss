@@ -15,6 +15,14 @@ set is left alone.
 
 Windows too (2026-11-28, win_update_pause.py): Windows Update paused as Settings does it,
 bounded, taken off after; a pause the person set is left alone.
+
+The OS's daily jobs too (2026-12-18, user "미루게", 20 GAP-275): at 00:00 Ubuntu's timers
+ran logrotate (which restarted cups), dpkg-db-backup and others on the ProBook and the
+pacers fell 6~8 ms behind on all three channels at once. While a test runs the Deployer
+stops those of ``HELD_TIMERS`` that are active and starts the same ones after; most are
+Persistent, so a missed run comes once the test is over, but only after ``TIMER_IDLE_S`` of
+idle: a run started right after the last one keeps them held. A marker file lists the ones
+it stopped, so a Deployer restart or a power cut gives them back at the next start.
 """
 
 from __future__ import annotations
@@ -37,6 +45,18 @@ APT::Periodic::Unattended-Upgrade "0";
 TEST_RUNNING = ("STARTING", "RUNNING", "STOPPING", "FAULT")
 SNAP_HOLD = "210h"  # longer than the longest test (200 h), then snapd goes on by itself
 SNAP_MARKER = "snap-held"
+TIMER_MARKER = "timers-held"
+# senderPC 2026-12-18 (R20261218-012506): a Persistent timer started again catches up its
+# missed job within about a minute (motd-news 49 s after); timers come back only after
+# this long idle, so a run started soon after the last one does not meet that job
+TIMER_IDLE_S = 300.0
+# Ubuntu's daily and weekly system jobs (GAP-275); one that is not there reads "inactive"
+HELD_TIMERS = (
+    "logrotate.timer", "dpkg-db-backup.timer", "man-db.timer", "anacron.timer", "apt-daily.timer",
+    "apt-daily-upgrade.timer", "fstrim.timer", "e2scrub_all.timer", "motd-news.timer",
+    "update-notifier-download.timer", "update-notifier-motd.timer", "fwupd-refresh.timer",
+    "plocate-updatedb.timer", "sysstat-summary.timer", "systemd-tmpfiles-clean.timer",
+)  # fmt: skip
 
 Run = Callable[[list[str]], tuple[int, str]]
 
@@ -52,7 +72,7 @@ def _run(argv: list[str]) -> tuple[int, str]:
 class UpdateHold:
     def __init__(self, apt_dir: Path | None = APT_DIR, state_dir: Path | None = None,
                  run: Run = _run, snap: bool | None = None,
-                 win_pause: Any = None) -> None:  # fmt: skip
+                 win_pause: Any = None, timers: bool | None = None) -> None:  # fmt: skip
         self.path = apt_dir / FILE if apt_dir is not None and apt_dir.is_dir() else None
         self._idle_since: float | None = None
         self.error: str | None = None
@@ -60,16 +80,28 @@ class UpdateHold:
         has_snap = shutil.which("snap") is not None if snap is None else snap
         self.marker = state_dir / SNAP_MARKER if state_dir is not None and has_snap else None
         self.win = win_pause  # WindowsUpdatePause on a Windows node, else None
+        has_systemd = shutil.which("systemctl") is not None if timers is None else timers
+        self.timer_marker = (state_dir / TIMER_MARKER
+                             if state_dir is not None and has_systemd else None)  # fmt: skip
 
     @property
     def held(self) -> bool:
+        return self.updates_held or self.timers_held
+
+    @property
+    def updates_held(self) -> bool:
         apt = self.path is not None and self.path.exists()
         return apt or (self.win is not None and self.win.paused)
+
+    @property
+    def timers_held(self) -> bool:
+        return self.timer_marker is not None and self.timer_marker.exists()
 
     def clear_leftover(self) -> None:
         """Deployer start: a file from before (power cut) goes; a running test puts it
         back within a second."""
         self._write(False)
+        self._timers(False)
 
     def seen(self, state: str | None, now: float | None = None) -> None:
         """The node's state from the watch (None = not answering: keep as it is)."""
@@ -78,13 +110,16 @@ class UpdateHold:
             return
         if state in TEST_RUNNING:
             self._idle_since = None
-            if not self.held:
+            if not self.updates_held:
                 self._write(True)
+            self._timers(True)  # no-op once held
             return
         if self._idle_since is None:
             self._idle_since = now
-        if self.held and now - self._idle_since >= IDLE_S:
+        if self.updates_held and now - self._idle_since >= IDLE_S:
             self._write(False)
+        if self.timers_held and now - self._idle_since >= TIMER_IDLE_S:
+            self._timers(False)
 
     def _write(self, on: bool) -> None:
         self._apt(on)
@@ -128,3 +163,28 @@ class UpdateHold:
             m.unlink(missing_ok=True)
         else:
             self.error = f"snap refresh --unhold: {out}"
+
+    def _timers(self, on: bool) -> None:
+        """GAP-275: the OS's own daily jobs wait until the test is over."""
+        m = self.timer_marker
+        if m is None or on == m.exists():
+            return
+        if on:
+            rc, out = self._run(["systemctl", "is-active", *HELD_TIMERS])
+            states = out.splitlines()
+            active = [t for t, st in zip(HELD_TIMERS, states, strict=False) if st == "active"]
+            if active:
+                rc, out = self._run(["systemctl", "stop", *active])
+                if rc != 0:
+                    self.error = f"systemctl stop timers: {out}"
+                    return
+            m.parent.mkdir(parents=True, exist_ok=True)
+            m.write_text("".join(t + "\n" for t in active), encoding="utf-8")
+            return
+        ours = [t for t in m.read_text(encoding="utf-8").split() if t in HELD_TIMERS]
+        if ours:
+            rc, out = self._run(["systemctl", "start", *ours])
+            if rc != 0:
+                self.error = f"systemctl start timers: {out}"
+                return
+        m.unlink(missing_ok=True)

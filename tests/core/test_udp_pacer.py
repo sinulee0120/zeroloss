@@ -148,3 +148,55 @@ def test_a_datagram_too_late_for_live_is_dropped_not_sent_late() -> None:
     reports: list[dict[str, float]] = []
     p.run(lambda: next(rounds), reports.append)
     assert sent == [b"fresh"] and (p.dropped == 1 or reports[-1]["dropped"] == 1)
+
+
+class _Clocked:
+    """A pacer on a made-up clock: sleeps and sends move it on (GAP-276)."""
+
+    def __init__(self, wake_late_s: float, send_s: float) -> None:
+        self.t, self.wake_late_s, self.send_s = 0.0, wake_late_s, send_s
+
+    def sendto(self, data: bytes, dest: tuple[str, int]) -> None:
+        self.t += self.send_s
+
+    def setblocking(self, flag: bool) -> None:
+        pass
+
+    def sleep(self, s: float) -> None:
+        self.t += s + self.wake_late_s
+
+    def clock(self) -> float:
+        self.t += 1e-6  # each look at the clock takes a moment, as the spin needs
+        return self.t
+
+
+def _one_report(monkeypatch: object, wake_late_s: float, send_s: float,
+                waits: list[tuple[float, int]]) -> dict[str, float]:  # fmt: skip
+    from collections import deque
+
+    monkeypatch.setattr(udp_pacer, "REPORT_S", 0.0005)  # type: ignore[attr-defined]
+    c = _Clocked(wake_late_s, send_s)
+    w = iter(waits)
+    p = udp_pacer.Pacer(c, c, ("239.1.1.1", 5000), 1e6,  # type: ignore[arg-type]
+                        clock=c.clock, sleep=c.sleep, waits=lambda: next(w))  # fmt: skip
+    p.queue = deque([(0.0, b"a" * 1328), (0.0, b"b" * 1328), (0.0, b"c" * 1328)])
+    p._drain = lambda: None  # type: ignore[method-assign]
+    reports: list[dict[str, float]] = []
+    p.run(lambda: bool(reports) or not p.queue, reports.append)
+    return reports[0]
+
+
+def test_a_late_second_says_where_it_was_held_up(monkeypatch: object) -> None:
+    """GAP-276 (2026-12-18 user: "수신기 송신기는 문제가 나오면 안돼"): the ProBook's
+    pacers ran 10~20 ms late about once a run and nothing said why."""
+    r = _one_report(monkeypatch, 0.019, 0.0005, [(1.0, 5), (1.0186, 6)])
+    assert 17000 <= r["late_us"] <= 19100 and 19000 <= r["wake_late_us"] <= 19010
+    assert 500 <= r["send_max_us"] <= 510
+    assert r["cpu_wait_us"] == 18600 and r["pushed_off"] == 1
+
+
+def test_an_on_time_second_stays_short(monkeypatch: object) -> None:
+    """GAP-276: the usual second says nothing more than before."""
+    r = _one_report(monkeypatch, 0.0, 0.0, [(0.0, 0), (0.0, 0)])
+    assert r["late_us"] < 2000
+    assert "send_max_us" not in r and "cpu_wait_us" not in r

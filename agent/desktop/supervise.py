@@ -31,6 +31,8 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 
+from core.blocks.process_runner import NO_WINDOW
+
 CHILD = "--child"
 START_AGAIN = 75  # the child asks for it: the node was updated, the new build starts now
 RESTART_AFTER_S = 5.0  # past the node's 3 s link window: the old Desktop is gone first
@@ -46,7 +48,7 @@ _stopped = False  # SIGTERM / SIGHUP came: no restart
 def run_child(argv: list[str]) -> int:
     """The Desktop as a child, known to the stop handler while it runs."""
     global _child
-    with subprocess.Popen(argv) as p:
+    with subprocess.Popen(argv, creationflags=NO_WINDOW) as p:  # Windows: no console
         _child = p
         try:
             return p.wait()

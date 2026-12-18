@@ -26,6 +26,7 @@ from core.blocks.ts_analyzer import TsAnalyzer
 from core.events.bus import Event, EventBus, Level
 from core.protocol.envelope import ZlError
 from modules.iptv.marker import FRAME_BITS, STRIP_H, STRIP_W, Marker, read_strip, strip_filter
+from modules.iptv.sender import seam
 from modules.iptv.sender.commands import FIRST_ES_PID, PMT_PID, QUALITIES, prepare_command
 from modules.iptv.sender.sources import av_end_gap, digest, fits, legacy_digest, probe
 
@@ -230,6 +231,7 @@ class Preparer:
             own = self.made_as_is(source)
             if own is not None and (own["quality"], own["ch"], own["muxrate_bps"]) == (
                     quality, ch, muxrate_bps):  # fmt: skip
+                self._seam_fitted(source, muxrate_bps)
                 return source  # a made file put in the media folder (the offline kit)
         for legacy in (False, True) if source is not None else (False,):
             try:
@@ -248,8 +250,40 @@ class Preparer:
                 and desc.get("bytes") == size
             )
             if ok:
+                self._seam_fitted(path, muxrate_bps)
                 return path
         return None
+
+    def _seam_fitted(self, path: Path, muxrate_bps: int) -> None:
+        """GAP-277: a file made before the seam fit gets it once, in place (its last
+        seconds only); its description says so and keeps its new size. One that cannot
+        be fitted is said once and sent as it is."""
+        desc_path = path.with_suffix(".json")
+        try:
+            desc = json.loads(desc_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if desc.get("seam") == seam.SEAM_VERSION:
+            return
+        try:
+            gap = seam.fit(path, muxrate_bps)
+            desc["seam_gap_ms"] = round(gap * 1000, 1)
+            text = f"{path.name}: loop seam fitted (it had {gap * 1000:.0f} ms with no picture)"
+            told: tuple[str, Level, str] = ("ZL-INFO", "info", text)
+        except (OSError, seam.SeamError) as e:
+            desc["seam_error"] = str(e)
+            told = ("ZL-SND-020", "warn", f"{path.name}: the loop seam could not be "
+                    f"fitted ({e}); it keeps a short gap at every loop")  # fmt: skip
+        desc |= {"seam": seam.SEAM_VERSION, "bytes": path.stat().st_size}
+        if "seam_gap_ms" in desc:
+            desc["sha256"] = None
+        try:
+            tmp = desc_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(desc, indent=2), encoding="utf-8")
+            tmp.replace(desc_path)
+        except OSError:
+            pass
+        self._event(*told)
 
     def made_as_is(self, source: Path) -> dict[str, Any] | None:
         """A finished 10-minute made file used as a source (2026-10-31 user: the kit
@@ -419,6 +453,10 @@ class Preparer:
             job_s = self._encode(job, q, part, progress)
             with self._lock:
                 job.state, job.percent, job.left_s = "checking", None, None
+            try:
+                self._seam_gap_s = seam.fit(part, job.muxrate_bps)  # GAP-277
+            except seam.SeamError as e:
+                raise _Failed(f"loop seam: {e}") from e
             wrong = check_prepared(part, job.muxrate_bps, job.ch)
             if not wrong:
                 wrong = end_problems(part, job_s, self.ffprobe)
@@ -538,6 +576,8 @@ class Preparer:
             "bytes": part.stat().st_size,
             "sha256": digest.hexdigest(),
             "check": [],
+            "seam": seam.SEAM_VERSION,  # GAP-277: the bytes last as long as the pictures
+            "seam_gap_ms": round(getattr(self, "_seam_gap_s", 0.0) * 1000, 1),
             "made_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         part.replace(final)

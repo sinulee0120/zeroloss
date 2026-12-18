@@ -139,6 +139,15 @@ def test_decoder_errors_from_the_log_are_glitch(tmp_path: Path) -> None:
     p._apply_mpv(True, got(22), c.t)
     s = p.take_second()
     assert (s.pb, s.decode_errors) == ("ok", 0) and "pde" not in s.record_keys()
+    # GAP-274 (R20261217-213643 t460-rx e493): a reordered TS packet mpv's demuxer threw
+    # away is damage the player saw, as a set-top box would
+    with log.open("ab") as f:
+        f.write(b"[ffmpeg/demuxer] mpegts: Packet corrupt (stream = 0, dts = 40113004).\n")
+    p._scan_log()
+    c.t += 0.1
+    p._apply_mpv(True, got(25), c.t)
+    s = p.take_second()
+    assert (s.pb, s.decode_errors) == ("glitch", 1)
 
 
 def test_vlc_counts_its_own_damage_lines(tmp_path: Path) -> None:

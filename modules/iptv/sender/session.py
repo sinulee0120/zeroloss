@@ -35,6 +35,34 @@ PACE_LATE_MS = 50.0
 UNSTABLE_TOLERANCE = 0.05  # SND-016 "unstable" (purple window, 05 5.2 / 5.3)
 
 
+def _held_where(d: dict[str, Any], late_ms: float) -> str:
+    """GAP-276 (2026-12-18 user: "수신기 송신기는 문제가 나오면 안돼"): what held the pacer
+    up in a late second, from what it measured itself. Its CPU wait is a sum over the
+    second's wake-ups (~15 ms on the ProBook), so only what is above the on-time seconds'
+    usual counts (senderPC R20261218-173832: 17.6 ms in late seconds, no baseline)."""
+    send, wake = float(d.get("send_max_us") or 0) / 1000, float(d.get("wake_late_us") or 0) / 1000
+    cpu, usual = d.get("cpu_wait_us"), d.get("usual_wait_us")
+    pushed = int(d.get("pushed_off") or 0)
+    extra = (float(cpu) - float(usual)) / 1000 if cpu is not None and usual is not None else None
+    seen = f"OS send call {send:.1f} ms, wake-up {wake:.1f} ms late"
+    if cpu is not None:
+        seen += f", waited {float(cpu) / 1000:.1f} ms for its CPU"
+        if usual is not None:
+            seen += f" (usual {float(usual) / 1000:.1f})"
+        seen += f", pushed off {pushed} times"
+    if send >= late_ms / 2:
+        why = "the OS send call held it (the card or its queue)"
+    elif pushed and extra is not None and extra >= late_ms / 2:
+        why = "a task above it took its CPU"
+    elif extra is not None and extra >= late_ms / 2:
+        why = "its CPU did not give way to it (kernel work there)"
+    elif wake >= late_ms / 2:
+        why = "it woke late (no extra wait for its CPU was counted)"
+    else:
+        why = "held while running (interrupt work or the firmware)"
+    return f"{why} ({seen})"
+
+
 @dataclass(frozen=True)
 class SenderConfig:
     ch: int
@@ -226,7 +254,9 @@ class SenderSession:
                                  c.local_address, c.local_port)  # fmt: skip
         log = self._dir / f"pace_ch{c.ch}{c.tag}.log"
         log.unlink(missing_ok=True)
-        self._pacer = ProcessRunner(f"pace_ch{c.ch}{c.tag}", argv, self._procs, log)
+        # GAP-276: by a pipe -- the pacer must never wait on the disk (5.5 s ext4 commits)
+        self._pacer = ProcessRunner(f"pace_ch{c.ch}{c.tag}", argv, self._procs, log,
+                                    log_by_pipe=True)  # fmt: skip
         self._pace_log = _PaceLog(log)
 
         def listening() -> bool:
@@ -358,10 +388,14 @@ class SenderSession:
             dropped = int(d.get("dropped") or 0)
             if late_ms >= PACE_LATE_MS or dropped:
                 self._late_said = True
-                self._event("ZL-SND-025", "warn",
-                            f"CH{self.cfg.ch} sending fell behind real time: {late_ms:.0f} ms "
-                            f"late, {dropped} datagrams too late for live, not sent")  # fmt: skip
-            elif self._late_said:
+                where = f"; {_held_where(d, late_ms)}" if "send_max_us" in d else ""
+                text = (f"CH{self.cfg.ch} sending fell behind real time: {late_ms:.0f} ms "
+                        f"late, {dropped} datagrams too late for live, not sent")  # fmt: skip
+                self._event("ZL-SND-025", "warn", text + where)
+            elif "send_max_us" in d:  # 2 ms or more late: where it was held up (GAP-276)
+                self._event("ZL-SND-029", "info", f"CH{self.cfg.ch} sending held up "
+                            f"{late_ms:.1f} ms, no loss: {_held_where(d, late_ms)}")  # fmt: skip
+            if late_ms < PACE_LATE_MS and not dropped and self._late_said:
                 # 2026-11-27 R20261127-112905: one late second at 6394 s stayed on the
                 # Problems board and the report said "open at the end" (as GAP-190)
                 self._late_said = False

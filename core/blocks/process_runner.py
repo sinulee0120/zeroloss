@@ -71,6 +71,16 @@ class StopResult:
     exit_code: int | None
 
 
+def _copy(src: IO[bytes], log: IO[bytes]) -> None:
+    """A child's pipe to its log file, as it comes, until the child is gone."""
+    with contextlib.suppress(OSError, ValueError):
+        while chunk := os.read(src.fileno(), 65536):
+            log.write(chunk)
+            log.flush()
+    with contextlib.suppress(OSError):
+        src.close()
+
+
 class ProcessRunner:
     def __init__(
         self,
@@ -81,7 +91,11 @@ class ProcessRunner:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         stop_timeout_s: float = 15.0,
+        log_by_pipe: bool = False,
     ) -> None:
+        """``log_by_pipe``: the child writes into a pipe and a thread here copies it to
+        ``log_path``, so the child never waits on the disk (GAP-276: the real-time pacer's
+        one line a second waited out the HDD's ext4 journal commit every 5.5 s)."""
         self.name = name
         self.argv = list(argv)
         self.stop_timeout_s = stop_timeout_s
@@ -93,6 +107,8 @@ class ProcessRunner:
         self._env = env
         self._proc: subprocess.Popen[bytes] | None = None
         self._log: IO[bytes] | None = None
+        self._log_by_pipe = log_by_pipe
+        self._copier: threading.Thread | None = None
         self._job: Any = None
         self._polite_ok = True  # Windows: whether CTRL_BREAK can reach it (a shared console)
         self._token = ""
@@ -179,7 +195,9 @@ class ProcessRunner:
         env = dict(self._env if self._env is not None else os.environ)
         env[TOKEN_ENV] = self._token
         self._log = self._log_path.open("ab") if self._log_path else None
-        out = self._log if self._log else subprocess.DEVNULL
+        out: Any = self._log if self._log else subprocess.DEVNULL
+        if self._log and self._log_by_pipe:
+            out = subprocess.PIPE
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": out,
@@ -199,6 +217,10 @@ class ProcessRunner:
             if _LINUX:
                 kwargs["preexec_fn"] = _die_with_parent
         self._proc = _spawn(self.argv, kwargs)
+        if self._log and self._proc.stdout is not None:
+            self._copier = threading.Thread(target=_copy, args=(self._proc.stdout, self._log),
+                                            name=f"{self.name}-log", daemon=True)  # fmt: skip
+            self._copier.start()
         if sys.platform == "win32":
             self._job = _WinJob()
             self._job.assign(self._proc)
@@ -244,6 +266,9 @@ class ProcessRunner:
         return True
 
     def _finish(self) -> None:
+        if self._copier is not None:
+            self._copier.join(FORCE_CONFIRM_S)  # the child is gone: the pipe ends
+            self._copier = None
         if self._log:
             self._log.close()
             self._log = None

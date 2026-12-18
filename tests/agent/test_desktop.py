@@ -505,3 +505,21 @@ def test_the_desktop_starts_again_once_new_modules_have_settled() -> None:
     assert changed() is False  # 4 s quiet
     t[0] = 18.5
     assert changed() is True  # settled: start again with the new modules
+
+
+def test_each_desktop_log_line_says_when() -> None:
+    """GAP-270 (receiverPC, build 2104): desktop.log lines had no time."""
+    import io
+
+    from agent.desktop.upkeep import MODULE_SETTLE_S, _Tee
+
+    screen, log = io.StringIO(), io.StringIO()
+    tee = _Tee(screen, log, clock=lambda: "T")
+    tee.write("Agent Desktop ended (exit code 75)")
+    tee.write(": starting it again\nmodules read again\n")
+    tee.write("\n")
+    assert screen.getvalue() == ("Agent Desktop ended (exit code 75): starting it again\n"
+                                 "modules read again\n\n")  # fmt: skip
+    assert log.getvalue() == ("T Agent Desktop ended (exit code 75): starting it again\n"
+                              "T modules read again\n\n")  # fmt: skip
+    assert MODULE_SETTLE_S >= 10  # longer than the ~7 s between two module installs

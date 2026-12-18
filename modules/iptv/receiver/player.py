@@ -739,7 +739,10 @@ class MpvPlayer(VlcPlayer):
     """mpv over its IPC (GAP-152): the frame number moves with every shown frame, so a
     freeze is told at FREEZE_S; drops are mpv's own counters."""
 
-    DAMAGE = re.compile(rb"Error while decoding frame")
+    # GAP-274 (2026-12-17 R20261217-213643): mpv's demuxer said "Packet corrupt" for 3 of
+    # the T460's 4 reordered seconds and the seconds still read "ok"; a broken TS packet
+    # the player took is the glitch a set-top box shows (user 2026-12-13, GAP-271)
+    DAMAGE = re.compile(rb"Error while decoding frame|mpegts: Packet corrupt")
     PROPS = ("estimated-frame-number", "decoder-frame-drop-count", "frame-drop-count",
              "hwdec-current")  # fmt: skip
 

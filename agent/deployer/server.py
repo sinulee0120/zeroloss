@@ -209,12 +209,18 @@ class Deployer:
     def _hold_updates(self) -> None:
         """SYS-005: automatic updates off while the node is in a test; logged on change."""
         h = self.update_hold
-        was = (h.held, h.error)
+        was = (h.updates_held, h.timers_held, h.error)
         h.seen((self._seen or {}).get("state") if self._seen else None)
-        if (h.held, h.error) != was:
-            text = h.error or ("automatic updates held for the test" if h.held
-                               else "automatic updates back on")  # fmt: skip
-            self.log("warn" if h.error else "info", f"ZL-SYS-005 {text}")
+        now = (h.updates_held, h.timers_held, h.error)
+        if h.error and h.error != was[2]:
+            self.log("warn", f"ZL-SYS-005 {h.error}")
+        parts = ("automatic updates", "daily jobs")  # each comes back on its own (GAP-275)
+        held = [n for n, a, b in zip(parts, was[:2], now[:2], strict=True) if b and not a]
+        back = [n for n, a, b in zip(parts, was[:2], now[:2], strict=True) if a and not b]
+        if held:
+            self.log("info", f"ZL-SYS-005 {' and '.join(held)} held for the test")
+        if back:
+            self.log("info", f"ZL-SYS-005 {' and '.join(back)} back on")
 
     def _import_media(self) -> None:
         """12 1 media_import: only while the node is idle (never during a test), every

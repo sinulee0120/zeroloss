@@ -335,5 +335,6 @@ def test_a_player_that_did_not_start_fails_the_start(svc: ControllerService) -> 
             run._fail_without_player({"rx", "tablet-1"})
         assert e.value.code == "ZL-RCV-019" and e.value.device == "rx"
         assert "no player for module iptv" in e.value.why
+        assert "no player for module iptv" in e.value.detail  # the node's own reason
     finally:
         run._plan, run.state = plan, state

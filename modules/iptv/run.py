@@ -1115,7 +1115,9 @@ def _playback_issue(summary: dict[str, Any]) -> bool:
     restarted while the packets were clean (no loss, no P1 error) — a receiver-side
     warning, never the router's fault."""
     pb = summary.get("playback") or {}
-    clean = not int((summary.get("loss") or {}).get("lost") or 0) \
+    loss = summary.get("loss") or {}
+    # GAP-271: packets out of order are the router's (red), not clean
+    clean = not int(loss.get("lost") or 0) and not int(loss.get("reordered_recovered") or 0) \
         and not int((summary.get("ts") or {}).get("p1_errors") or 0)  # fmt: skip
     # 2026-12-04 (R20261204-230451): a second with no packets is no clean second; a gap's
     # loss is counted when it ends, maybe in the next cell
@@ -1190,7 +1192,8 @@ def cell_values(summary: dict[str, Any]) -> list[dict[str, Any]]:
         item("received", "Packets", "", loss.get("received")),
         # sequence counters, as the reference board's "Seq R/D/L/G/E": reordered,
         # duplicates, late, gaps (loss events), TS continuity (CC) errors
-        item("reordered", "Reordered", "", loss.get("reordered_recovered")),
+        # GAP-271 (2026-12-13 user): out of order is the router's error, like loss
+        item("reordered", "Reordered", "", loss.get("reordered_recovered"), True),
         item("duplicates", "Duplicates", "", loss.get("duplicates")),
         item("late", "Late", "", loss.get("late_discarded"), True),
         item("gaps", "Gaps", "", loss.get("loss_events"), True),

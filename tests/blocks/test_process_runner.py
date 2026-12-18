@@ -262,3 +262,20 @@ def test_a_child_outlives_the_thread_that_asked_for_it(tmp_path: Path) -> None:
         assert r.poll() is ProcState.RUNNING
     finally:
         r.stop()
+
+
+def test_a_log_by_pipe_reaches_the_file_and_the_child_never_writes_it(tmp_path: Path) -> None:
+    """GAP-276: the real-time pacer's one line a second waited out the HDD's ext4 journal
+    commit every 5.5 s; by a pipe the child never waits on the disk."""
+    log = tmp_path / "child.log"
+    code = ("import os,stat,sys,time; print(stat.S_ISFIFO(os.fstat(1).st_mode), flush=True); "
+            "[print('line', i, flush=True) or time.sleep(0.02) for i in range(3)]; "
+            "time.sleep(60)")  # fmt: skip
+    r = ProcessRunner("piped", [PY, "-c", code], tmp_path, log, log_by_pipe=True)
+    r.start()
+    deadline = time.monotonic() + 10
+    while "line 2" not in (log.read_text() if log.exists() else "") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert log.read_text().splitlines() == ["True", "line 0", "line 1", "line 2"]
+    r.stop()
+    assert r.state is ProcState.IDLE

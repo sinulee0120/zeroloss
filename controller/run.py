@@ -1983,12 +1983,16 @@ class RunController:
         name = next((n for n in sorted(receivers) if n in seen), None)
         if name is None:
             return
+        # as RUN-009: our sentence in why, the node's own reason in detail (2026-12-17
+        # receiverPC: test_run_controller found detail empty)
         raise DeviceError(name, ZlError(
             "RCV-019",
             f"Player did not start on {name}",
-            seen[name],
+            f"The player on {name} showed no picture at Start, and playback is a start "
+            f"condition. {name} said: {seen[name]}",
             "Check Agent Desktop on that PC (its window and desktop.log), then press "
             "Start again.",
+            detail=seen[name],
         ))  # fmt: skip
 
     def _warmup_split(self, receivers: set[str]) -> tuple[list[str], list[str]]:

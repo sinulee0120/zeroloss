@@ -623,18 +623,20 @@ def test_link_down_of_a_nic_the_test_does_not_use_is_only_noted(lab: Any, hd_fil
 def test_player_that_cannot_start_fails_the_start_rcv_019(
     lab: Any, hd_file: Path, monkeypatch: Any
 ) -> None:
-    """10 "재생기가 안 켜짐" ①: playback on but no player -> start fails, rolled back."""
+    """10 "재생기가 안 켜짐" ①: playback on but no player -> start fails, rolled back.
+    GAP-268 (2026-12-12 user): with the player's own RCV-019 (09), not the warm-up's
+    RUN-009 that came only after its 15 s."""
     from modules.iptv.receiver import player as pl
 
     monkeypatch.setattr(pl, "mpv_binary", lambda: "/nonexistent/mpv")
     _, rc, events = lab
     with pytest.raises(ZlError) as e:
         rc.start(plan(hd_file, settings={**plan(hd_file)["settings"], "S-28": 6}))
-    assert e.value.code == "ZL-RUN-009"
+    assert e.value.code == "ZL-RCV-019"
     assert rc.state is RunState.IDLE and not tsp_running()
     node = [ev for ev in events if ev.data.get("from_node")]
     assert any(ev.code == "ZL-RCV-019" and ev.device == "local" for ev in node)  # S-40
-    assert "first_frame" in e.value.detail  # the node's reason reaches the user
+    assert "Player did not start" in e.value.detail  # the node's reason reaches the user
 
 
 def test_killed_player_does_not_touch_the_measurement(lab: Any, hd_file: Path) -> None:

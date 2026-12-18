@@ -19,6 +19,11 @@ byte for byte, to the real destination on that even schedule.
 - One line of JSON a second on stdout: datagrams sent, dropped as too late, the deepest
   queue, the latest send behind schedule (for the run record; the sender's rate report
   stays the source's).
+- Where a late second was held up (GAP-276, 2026-12-18 user: "수신기 송신기는 문제가 나오면
+  안돼"; the ProBook's pacers were 10~20 ms late about once a run with no loss and nothing
+  said why): a second ``HELD_S`` or more late also says the longest OS send call, the
+  longest late wake-up from a sleep, and how long this process waited for its CPU while
+  ready to run (Linux schedstat) and how often it was pushed off it.
 
 Run as its own process (``zeroloss pace …``) so nothing else in the node delays a send.
 """
@@ -28,7 +33,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import socket
+import stat
 import struct
 import sys
 import time
@@ -55,7 +62,21 @@ CATCH_UP_S = 0.02
 CATCH_UP = 0.98  # spacing factor while catching up
 LIVE_LATE_S = 0.1  # waited longer than this: too late for live, dropped (usual wait ~25 ms)
 REPORT_S = 1.0
+HELD_S = 0.002  # a second this late says where it was held up (usual late: p99 0.41 ms)
 RCVBUF = 8 << 20
+
+
+def cpu_waits() -> tuple[float, int] | None:
+    """(seconds this process waited for a CPU while ready to run, times another task
+    pushed it off its CPU) so far; None where the OS does not say (not Linux)."""
+    try:
+        with open("/proc/self/schedstat", encoding="ascii") as f:
+            waited_s = int(f.read().split()[1]) / 1e9
+        import resource
+
+        return waited_s, resource.getrusage(resource.RUSAGE_SELF).ru_nivcsw
+    except (OSError, ImportError, IndexError, ValueError):
+        return None
 
 
 def spacing_s(size: int, rate_bps: float, queued: int) -> float:
@@ -72,14 +93,20 @@ class Pacer:
         rate_bps: float,
         clock: Callable[[], float] = time.perf_counter,
         sleep: Callable[[float], None] = time.sleep,
+        waits: Callable[[], tuple[float, int] | None] = cpu_waits,
     ) -> None:
         self.listen, self.send, self.dest, self.rate = listen, send, dest, rate_bps
-        self.clock, self.sleep = clock, sleep
+        self.clock, self.sleep, self.waits = clock, sleep, waits
         self.queue: deque[tuple[float, bytes]] = deque()  # (arrived, datagram)
         self.sent = 0
         self.dropped = 0  # too late for live, this second
         self.max_queue = 0
         self.late_s = 0.0
+        self.send_max_s = 0.0  # longest OS send call this second (GAP-276)
+        self.wake_late_s = 0.0  # longest wake-up after its sleep's end this second
+        # a second's CPU wait is the sum over its ~3000 wake-ups (~15 ms on the ProBook):
+        # a late second's wait means something only against the on-time seconds' usual
+        self.usual_wait_s: float | None = None
         # 2026-11-21 review: one send the OS refused ("network unreachable": the card's
         # cable or Wi-Fi gone for a moment) ended this process, and the sender took it
         # for a dead tsp. It is counted and said each second; the schedule goes on
@@ -97,6 +124,7 @@ class Pacer:
         self.listen.setblocking(False)
         due = self.clock()
         next_report = due + REPORT_S
+        waits = self.waits()
         while not until():
             self._drain()
             if not self.queue:
@@ -107,6 +135,7 @@ class Pacer:
             wait = due - self.clock()
             if wait > SPIN_S:
                 self.sleep(wait - SPIN_S)
+                self.wake_late_s = max(self.wake_late_s, self.clock() - (due - SPIN_S))
             while self.clock() < due:
                 pass
             now = self.clock()
@@ -122,6 +151,7 @@ class Pacer:
                 except OSError as e:
                     self.send_errors += 1
                     self.error = str(e.strerror or e)
+                self.send_max_s = max(self.send_max_s, self.clock() - now)
                 due = max(due + spacing_s(len(data), self.rate, len(self.queue)), now - 0.002)
             if now >= next_report:
                 line: dict[str, Any] = {"sent": self.sent, "dropped": self.dropped,
@@ -129,8 +159,22 @@ class Pacer:
                                         "late_us": round(self.late_s * 1e6)}  # fmt: skip
                 if self.send_errors:
                     line |= {"send_errors": self.send_errors, "error": self.error}
+                was, waits = waits, self.waits()
+                waited = waits[0] - was[0] if was and waits else None
+                if self.late_s >= HELD_S:  # where it was held up (GAP-276)
+                    line |= {"send_max_us": round(self.send_max_s * 1e6),
+                             "wake_late_us": round(self.wake_late_s * 1e6)}  # fmt: skip
+                    if was and waits and waited is not None:
+                        line |= {"cpu_wait_us": round(waited * 1e6),
+                                 "pushed_off": waits[1] - was[1]}  # fmt: skip
+                        if self.usual_wait_s is not None:
+                            line["usual_wait_us"] = round(self.usual_wait_s * 1e6)
+                elif waited is not None:
+                    u = self.usual_wait_s
+                    self.usual_wait_s = waited if u is None else u * 0.9 + waited * 0.1
                 report(line)
                 self.max_queue, self.late_s, self.dropped, self.send_errors = 0, 0.0, 0, 0
+                self.send_max_s = self.wake_late_s = 0.0
                 next_report = now + REPORT_S
 
 
@@ -197,9 +241,17 @@ def main(argv: list[str] | None = None) -> int:
     host, _, port = a.to.rpartition(":")
     rx, tx = open_sockets(a.listen, host, a.ttl, a.local_address, a.local_port)
 
+    # GAP-276: the line goes to a pipe the sender copies to the log (never to the disk
+    # from here: the ext4 journal commit held this loop 2.6~3.2 ms every 5.5 s on the
+    # ProBook's HDD), and a full pipe loses the line rather than holding up a send
+    out = sys.stdout.fileno()
+    with contextlib.suppress(OSError, ValueError):
+        if stat.S_ISFIFO(os.fstat(out).st_mode):
+            os.set_blocking(out, False)
+
     def report(d: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps({"pace": d}) + "\n")
-        sys.stdout.flush()
+        with contextlib.suppress(BlockingIOError):
+            os.write(out, (json.dumps({"pace": d}) + "\n").encode())
 
     # off the CPUs busy with interrupts, and not on another channel's sender's CPU
     cpu = priority.pin(priority.claim_quiet_cpu())

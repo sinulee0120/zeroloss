@@ -17,7 +17,7 @@
 import os
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -67,6 +67,26 @@ def no_real_time_sync_or_wifi() -> Iterator[None]:
     yield
     for cls, before in kept:
         cls.__init__.__defaults__ = before
+
+
+def _no_real_adb(argv: Sequence[str], timeout: float) -> tuple[int, str]:
+    if list(argv[1:2]) == ["devices"]:
+        return 0, "List of devices attached\n"  # no tablets on a test node
+    return 1, "tests never use this PC's adb"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_real_adb() -> Iterator[None]:
+    """A node built by a test never runs this PC's adb (2026-12-17, receiverPC: after the
+    suite the T460's adb server belonged to the test user, started during the run, and the
+    node's tablet calls went through it). Tests of adb itself pass their own runner."""
+    from core.blocks.adb import Adb
+
+    before = Adb.__init__.__defaults__
+    assert before is not None and callable(before[0])
+    Adb.__init__.__defaults__ = (_no_real_adb, *before[1:])
+    yield
+    Adb.__init__.__defaults__ = before
 
 
 @pytest.fixture(autouse=True)

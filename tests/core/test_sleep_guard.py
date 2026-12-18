@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from agent.deployer.update_hold import FILE, IDLE_S, TEXT, UpdateHold
+from agent.deployer.update_hold import FILE, IDLE_S, TEXT, TIMER_IDLE_S, UpdateHold
 from core.blocks.sleep_guard import SleepGuard
 from core.lifecycle.state_flow import State
 from core.node import Node
@@ -168,7 +168,7 @@ def test_snaps_are_held_during_a_test_and_only_ours_lifted(tmp_path: Path) -> No
         calls.append(argv)
         return 0, theirs["hold"] if argv[1] == "get" else ""
 
-    h = UpdateHold(tmp_path, tmp_path / "deployer", snap, snap=True)
+    h = UpdateHold(tmp_path, tmp_path / "deployer", snap, snap=True, timers=False)
     h.seen("RUNNING", 0.0)
     assert ["snap", "refresh", "--hold=210h"] in calls and (
         tmp_path / "deployer" / "snap-held"
@@ -231,11 +231,11 @@ def test_deployer_holds_updates_while_the_node_tests(tmp_path: Path) -> None:
         node.state = "RUNNING"
         assert wait(lambda: d.health()["updates_held"] is True)
         node.state = "IDLE"
-        d.update_hold._idle_since = time.monotonic() - IDLE_S  # skip the 5 s wait
+        d.update_hold._idle_since = time.monotonic() - TIMER_IDLE_S  # skip the idle wait
         assert wait(lambda: d.health()["updates_held"] is False)
-        assert "ZL-SYS-005 automatic updates held" in (layout.deployer / "deployer.log").read_text(
-            encoding="utf-8"
-        )
+        log = (layout.deployer / "deployer.log").read_text(encoding="utf-8")
+        assert "ZL-SYS-005 automatic updates" in log and "held for the test" in log
+        assert "back on" in log
     finally:
         d.stop()
         node.close()

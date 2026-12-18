@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-MODULE_SETTLE_S = 5.0  # GAP-269: modules unchanged this long after an install = done
+# GAP-269: modules unchanged this long after an install = done. GAP-270 (build 2104):
+# 5 s fell inside the ~7 s between the iptv and the throughput install
+MODULE_SETTLE_S = 15.0
 LOG_NAME = "desktop.log"
 LOG_MAX_BYTES = 1_000_000  # then it becomes desktop.log.1 (one old file kept)
 
@@ -54,17 +57,35 @@ class ModulesChanged:
 class _Tee:
     """GAP-265: what goes to stderr goes to the Desktop's own log file too."""
 
-    def __init__(self, *streams: Any) -> None:
-        self.streams = [x for x in streams if x is not None]
+    def __init__(self, screen: Any, log: Any, clock: Any = None) -> None:
+        self.streams = [x for x in (screen, log) if x is not None]
+        self.log = log
+        self.clock = clock or (
+            lambda: datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        )
+        self._line_start = True
 
     def write(self, text: str) -> int:
         for x in self.streams:
+            out = text
+            if x is self.log and text:  # GAP-270 (receiverPC): each log line says when
+                out = self._stamped(text)
             try:
-                x.write(text)
+                x.write(out)
                 x.flush()
             except (OSError, ValueError):
                 pass
         return len(text)
+
+    def _stamped(self, text: str) -> str:
+        parts = text.split("\n")
+        out = []
+        for i, part in enumerate(parts):
+            if part and (i > 0 or self._line_start):
+                part = f"{self.clock()} {part}"
+            out.append(part)
+        self._line_start = text.endswith("\n")
+        return "\n".join(out)
 
     def flush(self) -> None:
         pass

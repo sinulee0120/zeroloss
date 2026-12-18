@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from core.blocks.process_runner import NO_WINDOW
 from core.blocks.time_sync import KEEP_ENV
 
 TIMEOUT_S = 10.0
@@ -35,7 +36,7 @@ Run = Callable[[list[str]], tuple[int, str]]
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
-                              check=False)  # fmt: skip
+                              check=False, creationflags=NO_WINDOW)  # fmt: skip
     except (OSError, subprocess.SubprocessError) as e:
         return 1, str(e)
     return done.returncode, (done.stdout + done.stderr).strip()

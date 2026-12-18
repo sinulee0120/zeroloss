@@ -43,6 +43,7 @@ HOLD_MAX_MS = 2.5 * BEACON_MS  # longer is a stall (a scan, a lost link), not po
 STALL_BEFORE_S = 5  # R-26: a second with no packets this soon before the loss: a stall
 STALL_MIN_S = 1.0  # R-27: this much of the stream (s) lost at once while still on the Wi-Fi
 STALL_SHARED_S = 30.0  # R-27: stalls on two receivers this close are one trouble
+STALL_PEER_TINY = 2  # R-27: another receiver losing this few then is its own (GAP-272)
 BURST_MIN = 2  # R-28: packets lost in a row (one at a time is R-22's)
 SHARED_SHARE = 0.5  # R-29: others rose at least this share of the held one's rise: shared
 # multicast-only causes (IGMP joins and queries, snooping, M2U, DTIM): a primed unicast run
@@ -512,7 +513,7 @@ def _from_events(out: Out, events: list[dict[str, Any]], got: set[str] | None = 
 def _from_seconds(out: Out, data: dict[str, Any]) -> None:
     seconds, offsets = data.get("seconds"), data.get("offsets") or {}
     rules = ("R-02", "R-05", "R-05a", "R-06", "R-08", "R-10", "R-17", "R-19", "R-20", "R-21",
-             "R-24", "R-26", "R-27", "R-28", "R-29")  # fmt: skip
+             "R-24", "R-26", "R-27", "R-28", "R-29", "R-30")  # fmt: skip
     if seconds is None:
         for rule in rules:
             out.lack(rule, NOT_FETCHED)
@@ -600,6 +601,7 @@ def _from_seconds(out: Out, data: dict[str, Any]) -> None:
     _delay_hold(out, data, seconds, offsets)
     _other_traffic(out, seconds, offsets)
     clean = _playback(out, seconds, offsets, _stop_at(events))
+    _out_of_order(out, seconds, offsets, _stop_at(events))
     _periodic(out, lost, clean)
     for rule, codes, window, text in (
         (
@@ -807,6 +809,12 @@ def _stall_alone(
             if whole and all(int(r.get("lost") or 0) == 0 and int(r.get("rx") or 0) > 0
                              for r in window):  # fmt: skip
                 peers.append(dev)
+            elif whole and all(int(r.get("rx") or 0) > 0 for r in window) and sum(
+                    int(r.get("lost") or 0) for r in window) <= STALL_PEER_TINY:  # fmt: skip
+                # GAP-272 (R20261213-005845: tablet-2 lost 9,231 in a 2.8 s stall while
+                # t460-rx lost one packet, its own R-22; the red box had no candidate): a
+                # packet or two elsewhere is no shared-path loss
+                continue
             elif not any(o[0].device == dev and near(s, o) for o in stalls):
                 all_fine = False
         if all_fine:
@@ -1421,8 +1429,12 @@ def _playback(
             # 2026-12-04 (R20261204-230451: both tablets got nothing for 10-25 s; their
             # frozen seconds were "packets clean", R-08 high): a second with no packets
             # counts no loss yet (the gap is counted when it ends), so it is not clean
+            # GAP-271 (R20261213-002610 t460-rx e440: 9 packets out of order, none lost,
+            # mpv "Packet corrupt"): the player takes them as they come, as a set-top box
+            # does; that is R-30's (the router), not the receiver's
             if all(not int(y.get("lost") or 0) and not int(y.get("cc") or 0)
-                   and y.get("rx") != 0 for y in around):  # fmt: skip
+                   and y.get("rx") != 0 for y in around) and not any(
+                       int(y.get("reo") or 0) for y in around[1:4]):  # fmt: skip
                 hits.append((key.rpartition("|")[0], e + offsets.get(key, 0.0)))
     if not seen_pb:
         out.lack("R-08", "playback was off or not reported")
@@ -1437,6 +1449,57 @@ def _playback(
             min(t for _, t in hits),  # the earliest, whichever receiver (2026-12-11 review)
         )
     return hits
+
+
+def _out_of_order(
+    out: Out,
+    seconds: dict[str, list[dict[str, Any]]],
+    offsets: dict[str, float],
+    stop_at: float | None = None,
+) -> None:
+    """R-30 (2026-12-13 user, GAP-271): packets that came out of order. The analysis puts
+    them back in order within its window and loses none, but a carrier set-top box takes
+    them as they arrive, so its picture breaks ("실제 에러니까"): red, the router's.
+    R20261213-002610 t460-rx e440: 9 out of order, none lost, the PC's player dropped 3
+    frames; each "Packet corrupt" of R20261212-224228 with no loss was such a second."""
+    count: dict[str, int] = {}
+    secs: dict[str, int] = {}
+    broke = 0
+    first: float | None = None
+    for key, lines in seconds.items():
+        if key not in offsets:
+            continue
+        dev = key.rpartition("|")[0]
+        by_e = {int(x["e"]): x for x in lines if x.get("type") == "s"}
+        for e, x in by_e.items():
+            n = int(x.get("reo") or 0)
+            at = e + offsets[key]
+            if n <= 0 or (stop_at is not None and at + 1 > stop_at):
+                continue
+            count[dev] = count.get(dev, 0) + n
+            secs[dev] = secs.get(dev, 0) + 1
+            first = at if first is None else min(first, at)
+            near = [by_e.get(e + d) or {} for d in (-1, 0, 1)]
+            if any(y.get("pb") not in (None, "ok") for y in near):
+                broke += 1
+    if not count:
+        return
+    total, n_s = sum(count.values()), sum(secs.values())
+    per = ", ".join(f"{d} {count[d]:,} in {secs[d]} s" for d in sorted(count))
+    seen = (f"; the player here showed damage, dropped or froze in {broke} of those "
+            "seconds" if broke else "")  # fmt: skip
+    out.add(
+        "R-30",
+        "Router",
+        "high",
+        f"The router did not deliver the stream in order: {total:,} packet(s) came out of "
+        f"order in {n_s} second(s) ({per}). A carrier set-top box takes packets as they "
+        "arrive and does not put them back, so its picture breaks (a glitch until the next "
+        f"clean frame){seen}. The reordered packets were not lost, but this is a router error. "
+        "Next: an air capture of those seconds shows which frames the router swapped.",
+        sorted(count),
+        first,
+    )
 
 
 def _steady(times: list[float]) -> float | None:

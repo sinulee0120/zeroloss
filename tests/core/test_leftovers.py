@@ -160,6 +160,7 @@ def test_programs_start_only_through_process_runner() -> None:
         "core/blocks/adb.py",  # `adb ...`, 20 s timeout (install 180 s, TAB-017)
         "core/blocks/wifi_caps.py",  # `iw` / `nmcli` reads and the managed switch, 10 s timeout
         "agent/deployer/update_hold.py",  # `snap refresh --hold`, 30 s timeout (GAP-169)
+        "agent/desktop/user_timers.py",  # `systemctl --user stop/start`, 10 s timeout (GAP-278)
         "agent/deployer/server.py",  # `apt-get install ./*.deb` of a .zlt, 900 s timeout,
         # L0 cannot use process_runner (GAP-172), refused while a test runs (INS-022)
         "controller/wan_route.py",  # nmcli / ip route; Windows powershell read, 15 s (GAP-88)

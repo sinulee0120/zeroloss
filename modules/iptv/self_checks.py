@@ -97,6 +97,7 @@ CELL_ROWS: list[tuple[str, CellInput, Color]] = [
     ("tablet app was down (TAB-003)", _ok(down_s=30), Color.GREY),
     ("sender slow only", _ok(slow_s=2), Color.YELLOW),
     ("playback issue, clean packets", _ok(playback_issue_with_clean_packets=True), Color.YELLOW),
+    ("packets out of order, none lost (GAP-271)", _ok(reordered=9), Color.RED),
     ("too few packets", CellInput(has_data=True, received=999, bitrate_avg_bps=35e6), Color.RED),
     ("too low bitrate", CellInput(has_data=True, received=5000, bitrate_avg_bps=99_999),
      Color.RED),

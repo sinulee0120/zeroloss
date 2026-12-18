@@ -26,6 +26,7 @@ from agent.desktop.link import DesktopLink
 from agent.desktop.screen_guard import Bus, ScreenGuard, WinScreen
 from agent.desktop.supervise import CHILD, START_AGAIN, supervise
 from agent.desktop.upkeep import ModulesChanged, keep_log, module_stamps
+from agent.desktop.user_timers import user_timer_hold
 from agent.desktop.view import ACTIVE, StatusView, status_view
 from agent.desktop.window import StatusWindow
 from core.blocks.tool_dirs import add_windows_tool_dirs
@@ -144,6 +145,14 @@ def main(argv: list[str] | None = None) -> int:
     if guard is not None:
         screen_timer.timeout.connect(guard.check)
         screen_timer.start(2000)
+    timers = user_timer_hold(folder)  # GAP-278: the session's timers wait for the test
+    timers_timer = QTimer()
+    if timers is not None:
+        timers.clear_leftover()
+        timers_timer.timeout.connect(
+            lambda: timers.seen(((link.status or {}).get("node") or {}).get("state")
+                                if link.status else None))  # fmt: skip
+        timers_timer.start(2000)
 
     def quit_desktop() -> None:
         state = ((link.status or {}).get("node") or {}).get("state")
@@ -157,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
                 return
         if guard is not None:
             guard.release()
+        if timers is not None and timers.held:
+            timers.clear_leftover()  # back on now: no Desktop is left to do it later
         link.stop()
         app.quit()
 
