@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from controller.precheck import is_wireless
 from core.events.bus import Event, Level, utc_now
 from core.protocol.envelope import ZlError
 
@@ -26,7 +27,7 @@ def _speed(mbps: int | None) -> str:
 
 
 def _wired(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [x for x in links if isinstance(x, dict) and not isinstance(x.get("wifi"), dict)]
+    return [x for x in links if isinstance(x, dict) and not is_wireless(x)]
 
 
 def level_of(link: dict[str, Any], needed_bps: int, usual_mbps: int) -> str:
@@ -90,7 +91,7 @@ class LinkJudge:
         usual = self.usual.setdefault(device, {})
         events: list[Event] = []
         for x in links:
-            if isinstance(x, dict) and isinstance(x.get("wifi"), dict):
+            if isinstance(x, dict) and is_wireless(x):
                 self._wireless.add((device, str(x.get("nic"))))
         wired = [x for x in _wired(links) if (device, str(x.get("nic"))) not in self._wireless]
         for key in [k for k in self._state if k in self._wireless]:

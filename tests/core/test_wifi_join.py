@@ -85,7 +85,12 @@ def test_join_wpa2_password_only_in_a_file_removed_at_once(tmp_path: Path) -> No
     assert nm[0] == ["nmcli", "connection", "delete", "id", PROFILE]  # the same profile again
     add = nm[1]
     assert add[add.index("ifname") + 1] == "wlp4s0" and add[add.index("con-name") + 1] == PROFILE
-    for key in ("ipv4.never-default", "ipv6.never-default"):  # the wired link keeps the route
+    for key in (
+        "ipv4.never-default",
+        "ipv6.never-default",  # the wired link keeps the route
+        "ipv4.ignore-auto-dns",
+        "ipv6.ignore-auto-dns",
+    ):  # and the DNS (GAP-279)
         assert add[add.index(key) + 1] == "yes"
     assert add[add.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
     assert not any("enp0s31f6" in " ".join(c) for c in nm)  # the wired NIC is not touched

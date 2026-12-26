@@ -94,6 +94,8 @@ class PrimedSender:
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
         self._next_try = 0.0
+        self._said = ""  # the last error told
+        self._down = False  # it sent, then its restart failed: the sender's trouble (GAP-302)
 
     @property
     def ssrc(self) -> int:
@@ -135,7 +137,8 @@ class PrimedSender:
             "tx_bitrate_bps": None, "restarts": 0, "tx_packets": None,
             "interval_dev_ms": None, "source": self.cfg.source,
         }  # fmt: skip
-        age = round(time.monotonic() - self.last_prime, 1) if self.last_prime else None
+        last = self.last_prime  # the loop may clear it meanwhile
+        age = round(time.monotonic() - last, 1) if last else None
         return {
             **base,
             "state": self.flow.state.value,
@@ -159,15 +162,42 @@ class PrimedSender:
                 data, src = b"", None
             except OSError:
                 return  # closed by stop()
-            mine = (self.prime.run_id, self.cfg.ch, self.prime.flow)
-            if src is not None and parse_prime(data) == mine:
-                self.last_prime = time.monotonic()
-                self.primes += 1
-                self._follow((str(src[0]), int(src[1])))
-            elif src is not None and parse_stop(data) == mine:
-                self._left((str(src[0]), int(src[1])))
-            self._check_lost()
-            self._check_fault()
+            try:
+                self._handle(data, src)
+            except Exception as e:  # GAP-286: the wait for primes never ends by an error
+                self._next_try = time.monotonic() + RETRY_S
+                if repr(e) != self._said:
+                    self._said = repr(e)
+                    self._event("ZL-SYS-008", "error", f"CH{self.cfg.ch} flow failed: {e!r}")
+                self._not_sending(repr(e))
+
+    def _handle(self, data: bytes, src: Any) -> None:
+        mine = (self.prime.run_id, self.cfg.ch, self.prime.flow)
+        if src is not None and parse_prime(data) == mine:
+            self.last_prime = time.monotonic()
+            self.primes += 1
+            self._follow((str(src[0]), int(src[1])))
+        elif src is not None and parse_stop(data) == mine:
+            self._left((str(src[0]), int(src[1])))
+        self._check_lost()
+        self._check_fault()
+
+    def _not_sending(self, why: str) -> None:
+        """Its receiver gets nothing now, and that is this PC's doing: SND-005 keeps the
+        sender's trouble window open (purple, 05 5.3) until ``_sending``. It was red, the
+        router's, with SYS-008 or SND-019 alone (GAP-302)."""
+        s = self._session
+        alive = s is not None and s.flow.state is State.RUNNING
+        if self.flow.state is State.RUNNING and not alive and not self._down:
+            self._down = True
+            self._event("ZL-SND-005", "error", f"CH{self.cfg.ch} sending did not start again, "
+                        f"next try in {RETRY_S:g} s: {why}")  # fmt: skip
+
+    def _sending(self, text: str) -> None:
+        self._said = ""  # the same error later is news again
+        if self._down:
+            self._down = False
+            self._event("ZL-INFO", "info", f"CH{self.cfg.ch} {text}", clears=["ZL-SND-005"])
 
     def _left(self, src: tuple[str, int]) -> None:
         """The receiver changed channel: its flow ends now, no SND-021 later."""
@@ -176,6 +206,7 @@ class PrimedSender:
         self.dest = None
         self.last_prime = None
         self._stop_session()
+        self._sending("receiver left")  # nobody waits for it: no trouble any more
         self._event("ZL-INFO", "info", f"CH{self.cfg.ch} receiver left, flow stopped")
 
     def _follow(self, src: tuple[str, int]) -> None:
@@ -194,10 +225,12 @@ class PrimedSender:
         )
         try:
             session.start()
-        except ZlError:
+        except ZlError as e:
             self._next_try = time.monotonic() + RETRY_S
-            return  # SND-019 / SND-001 already published by the session
+            self._not_sending(e.what)  # SND-019 / SND-001 already published by the session
+            return
         self._session = session  # stop() waits for this thread, then stops it
+        self._sending("sending again")
         self.last_prime = time.monotonic()  # the start took seconds: that is not silence
         if self._halt.is_set():
             return
@@ -227,13 +260,15 @@ class PrimedSender:
         after: State = s.flow.state  # stop() moved it (mypy keeps the narrowing above)
         return after is State.IDLE
 
-    def _event(self, code: str, level: Level, text: str) -> None:
-        data = {
+    def _event(self, code: str, level: Level, text: str, clears: list[str] | None = None) -> None:
+        data: dict[str, Any] = {
             "module": "iptv",
             "ch": self.cfg.ch,
             "flow": self.prime.flow,
             "slot": self.prime.slot,
         }
+        if clears:
+            data["clears"] = clears  # 02 8
         self.bus.publish(Event(code, level, text, data=data))
 
     def _changed(self, name: str, old: State, new: State, reason: str) -> None:

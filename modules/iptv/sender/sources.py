@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import unicodedata
 from pathlib import Path
@@ -21,6 +22,7 @@ from modules.iptv.sender.commands import QUALITIES
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".m4v", ".ts")
 PROBE_TIMEOUT_S = 15.0
 END_TAIL_S = 5.0  # av_end_gap reads only the last seconds of a file
+END_TRIES = 3  # ffprobe 9.0.2 (Windows) gave no line for 18 of 632 reads of good files
 
 
 DIGEST_PART = 4 * 1024 * 1024  # bytes read from each end of the file
@@ -76,9 +78,24 @@ def probe(path: Path, ffprobe: str = "ffprobe") -> dict[str, Any]:
         "height": int(video.get("height") or 0) or None,
         "fps": _fps(str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "")),
         "duration_s": _float((info.get("format") or {}).get("duration")),
+        "video_end_s": _video_end(video, info.get("format") or {}),
         "audio": any(s.get("codec_type") == "audio" for s in streams),
         "error": None,
     }
+
+
+def _video_end(video: dict[str, Any], fmt: dict[str, Any]) -> float | None:
+    """When the picture ends, from the file's start (GAP-282); None = the file does not
+    say. Matroska has it only as a tag (``DURATION``, or ``DURATION-eng`` with the track's
+    language, GAP-297), and there it is the end time itself."""
+    dur = _float(video.get("duration"))
+    if dur is not None:
+        late = (_float(video.get("start_time")) or 0.0) - (_float(fmt.get("start_time")) or 0.0)
+        return dur + max(0.0, late)
+    tags = video.get("tags") or {}
+    tag = next((v for k, v in tags.items() if re.fullmatch(r"DURATION(-\w+)?", k)), None)
+    m = re.match(r"(\d+):(\d+):(\d+(?:\.\d+)?)", str(tag))
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else None
 
 
 def av_end_gap(path: Path, length_s: float, ffprobe: str = "ffprobe") -> float | None:
@@ -90,23 +107,34 @@ def av_end_gap(path: Path, length_s: float, ffprobe: str = "ffprobe") -> float |
         argv = [ffprobe, "-v", "error", "-read_intervals", f"{max(0.0, length_s - END_TAIL_S)}%",
                 "-select_streams", stream, "-show_entries", "packet=pts_time,duration_time",
                 "-of", "csv=p=0", str(path)]  # fmt: skip
-        try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False,
-                                  creationflags=NO_WINDOW)  # fmt: skip
-        except (OSError, subprocess.SubprocessError):
-            return None
         end = None
-        for line in done.stdout.split():
-            pts, dur, *_ = [*line.split(","), "", ""]  # ffprobe may end a line with ","
+        for _ in range(END_TRIES):  # GAP-297: an empty answer refused a good, finished file
             try:
-                t = float(pts) + (float(dur) if dur and dur != "N/A" else 0.0)
-            except ValueError:
-                continue
-            end = t if end is None else max(end, t)
+                done = subprocess.run(argv, capture_output=True, text=True,
+                                      errors="replace", timeout=60,
+                                      check=False, creationflags=NO_WINDOW)  # fmt: skip
+            except (OSError, subprocess.SubprocessError):
+                return None
+            end = _last_end(done.stdout)
+            if end is not None:
+                break
         if end is None:
             return None
         ends.append(end)
     return abs(ends[0] - ends[1])
+
+
+def _last_end(csv: str) -> float | None:
+    """The latest packet end in ffprobe's ``pts_time,duration_time`` lines."""
+    end = None
+    for line in csv.split():
+        pts, dur, *_ = [*line.split(","), "", ""]  # ffprobe may end a line with ","
+        try:
+            t = float(pts) + (float(dur) if dur and dur != "N/A" else 0.0)
+        except ValueError:
+            continue
+        end = t if end is None else max(end, t)
+    return end
 
 
 def fits(facts: dict[str, Any]) -> dict[str, dict[str, Any]]:

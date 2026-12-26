@@ -288,6 +288,116 @@ def test_timer_scans_are_paused_kept_and_put_back(tmp_path: Path) -> None:
     assert not (tmp_path / "scans-paused.json").exists()
 
 
+def _full_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Path.write_text
+
+    def full(self: Path, text: str, *a: Any, **k: Any) -> int:
+        real(self, "", *a, **k)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full)
+
+
+def test_nothing_is_changed_on_a_tablet_without_a_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-298: a full disk emptied the note of what to put back and said nothing: the
+    tablet kept its scans off and its network held for good."""
+    changed: list[str] = []
+
+    class A(FakeAdb):
+        def __call__(self, argv: Sequence[str], timeout: float) -> tuple[int, str]:
+            cmd = " ".join(argv[1:])
+            if "pm list packages -e" in cmd:
+                return 0, "package:com.samsung.android.mcfds\n"
+            if "disable-user" in cmd or "set-" in cmd:
+                changed.append(cmd)
+                return 0, "new state: disabled-user"
+            if "get-ipreach" in cmd:
+                return 0, "IPREACH_DISCONNECT state is true"
+            return super().__call__(argv, timeout)
+
+    t = Tablets(Adb(lambda: "adb", A(1, "")), tmp_path / "x.apk")
+    t.pause_timer_scans("A1")
+    before = len(changed)
+    _full_disk(monkeypatch)
+    with pytest.raises(TabletError, match="No space"):
+        t.pause_timer_scans("B2")
+    with pytest.raises(TabletError, match="No space"):
+        t.hold_wifi("B2", "TV")
+    assert len(changed) == before
+    assert [r["ok"] for r in t.resume_timer_scans()] == [True]  # A1's note is still there
+
+
+def test_two_tablets_never_lose_each_others_note(tmp_path: Path) -> None:
+    t = Tablets(Adb(lambda: "adb", FakeAdb(1, "")), tmp_path / "x.apk")
+    jobs = [threading.Thread(target=t._note, args=("n.json", f"T{i}", [str(i)]))
+            for i in range(12)]  # fmt: skip
+    for j in jobs:
+        j.start()
+    for j in jobs:
+        j.join(10)
+    assert t._noted("n.json") == {f"T{i}": [str(i)] for i in range(12)}
+
+
+def test_a_tablet_that_did_not_hear_the_stop_is_told_again(tmp_path: Path) -> None:
+    """GAP-300: its answer was lost: it received on for good, and the router sent it the
+    channel in later tests it had no part in."""
+    told: list[tuple[str, str]] = []
+    away = {"A1"}
+
+    class T(Tablets):
+        def call(
+            self, serial: str, method: str, path: str, params: dict[str, Any] | None = None
+        ) -> Any:
+            if serial in away and path.endswith("/stop"):
+                raise TabletError("tablet app", "timed out")
+            told.append((serial, path.rsplit("/", 1)[-1]))
+            return {}
+
+        def app_running(self, serial: str) -> bool:
+            return serial != "C3"  # its app is gone: it receives nothing
+
+    def tablets() -> Tablets:
+        return T(Adb(lambda: "adb", FakeAdb(1, "")), tmp_path / "x.apk")
+
+    t = tablets()
+    for sn in ("A1", "B2", "C3"):
+        t.start_receiving(sn, {"group": "239.1.1.1"})
+    t.stop_receiving("B2")  # heard: not told again
+    with pytest.raises(TabletError):
+        t.stop_receiving("A1")
+    t = tablets()  # Reset All, or a restart of this program
+    assert [(r["what"], r["ok"]) for r in t.stop_left_receiving()] == [
+        ("A1 receiving", False), ("C3 receiving", True)]  # fmt: skip
+    away.clear()
+    told.clear()
+    assert [r["ok"] for r in t.stop_left_receiving()] == [True] and told == [("A1", "stop")]
+    assert t.stop_left_receiving() == []
+
+
+def test_an_answer_of_the_app_that_is_cut_off_is_no_answer(tmp_path: Path) -> None:
+    """GAP-299: http.client's own error ended that tablet's measuring."""
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+
+        def serve() -> None:
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    c.recv(4096)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{")
+
+        threading.Thread(target=serve, daemon=True).start()
+        t = Tablets(Adb(lambda: "adb", FakeAdb(srv.getsockname()[1], "")), tmp_path / "x.apk")
+        with pytest.raises(TabletError):
+            t.call("A1", "GET", "/v1/records?after=0")
+
+
 def test_a_refused_pause_is_not_recorded_as_paused(tmp_path: Path) -> None:
     class Refuse(FakeAdb):
         def __call__(self, argv: Sequence[str], timeout: float) -> tuple[int, str]:
@@ -352,7 +462,10 @@ def test_wifi_standard_and_a_width_only_when_the_rate_says_it() -> None:
     out = ('WifiInfo: SSID: "ZL_TEST", BSSID: 02:00:5e:00:00:01, Wi-Fi standard: 11ax, '
            "RSSI: -32, Link speed: 1201Mbps, Tx Link speed: 1201Mbps, Rx Link speed: 1201Mbps, "
            "Frequency: 5745MHz, Net ID: 8")  # fmt: skip
-    assert parse_wifi_status(out) == {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": None}
+    assert parse_wifi_status(out) == {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": None,
+                                      "bssid": "02:00:5e:00:00:01"}  # fmt: skip
+    hidden = out.replace("02:00:5e:00:00:01", "02:00:00:00:00:00")  # Android's "not told"
+    assert "bssid" not in parse_wifi_status(hidden)
     on = 'Wifi is connected to "ZL_TEST" ' + out
     assert parse_wifi_status(on)["ssid"] == "ZL_TEST"  # TAB-019 watches it
     assert width_from_rate("11ax", 1201) == 80  # HE 2x2 MCS 11

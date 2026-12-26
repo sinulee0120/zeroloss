@@ -319,8 +319,8 @@
   },
   "ZL-NET-008": {
    "what": "Packets out of order",
-   "why": "Packets arrived in another order.",
-   "fix": "Nothing needed if fixed within the window; late ones count as loss."
+   "why": "The router sent the packets in another order than it got them. A set-top box does not sort them again, so its picture breaks up.",
+   "fix": "This is the router's fault: send the report with its evidence files to the router's engineers."
   },
   "ZL-NET-009": {
    "what": "Sender restarted (new stream)",
@@ -371,6 +371,11 @@
    "what": "The sender PC sent behind real time",
    "why": "The even-spacing sender on the sender PC could not send on time (another program or a driver held the PC), so the stream left it late.",
    "fix": "Close what else runs on the sender PC; if its Wi-Fi driver logs resets, turn its Wi-Fi off during tests. Losses then are the sender's, not the router's."
+  },
+  "ZL-NET-027": {
+   "what": "The router asks for a receiver and gets no answer",
+   "why": "The router asks over the network who has the receiver's address (an ARP broadcast) and hears nothing back: the question does not reach the receiver over the Wi-Fi, or the receiver has left the Wi-Fi. After a few seconds the router stops sending the stream to it, until the receiver itself speaks to the router.",
+   "fix": "If this receiver has a problem of its own in this list (it lost the Wi-Fi, its app is down), see that one first. If it has none, there is nothing to do on the test PCs or tablets: the router under test does not bring its Wi-Fi broadcasts to it. The test goes on, and the report names it as the cause of the stall (R-27)."
   },
   "ZL-NET-026": {
    "what": "A PC set to Wireless receives on its cable",
@@ -531,6 +536,11 @@
    "what": "The receiver PC is not on the test Wi-Fi",
    "why": "It could not connect to the test Wi-Fi (no Wi-Fi name set, wrong password, network not found or no address).",
    "fix": "Set the test Wi-Fi (zeroloss wifi set) or connect the PC by hand, then press Start again."
+  },
+  "ZL-RCV-025": {
+   "what": "The stream comes in by another network card of this PC",
+   "why": "This PC is on the router with two network cards, and the router sent the stream to the one that is not under test. The marked seconds measured that card's path. Packets out of order at the change are not counted against the router.",
+   "fix": "Nothing to do now. To avoid it, leave only the card under test on this router, or put the other card on another network."
   },
   "ZL-RCV-024": {
    "what": "Cannot send the prime for the player",
@@ -855,7 +865,7 @@
   "ZL-TAB-006": {
    "what": "Tablet Wi-Fi address changed",
    "why": "The tablet got a new IP (DHCP renewal).",
-   "fix": "Nothing to do: the tablet joined again."
+   "fix": "Nothing to do: the tablet keeps its Video channel."
   },
   "ZL-TAB-007": {
    "what": "Tablet battery low or hot",
@@ -981,6 +991,11 @@
    "what": "The sender PC sent a second a little late (no loss)",
    "why": "The even-spacing sender on the sender PC was held up 2 ms or more in one second, below what can make a receiver lose anything. The line says what held it: the OS send call, another task on its CPU, the kernel not giving way, a late timer or interrupt work.",
    "fix": "Nothing to do during the test. If it comes often, send the logs (Export diagnostics): it shows what on the sender PC should be moved off the sending CPUs."
+  },
+  "ZL-SND-030": {
+   "what": "A made video keeps a short gap where it repeats",
+   "why": "The sender repeats the video, and its end could not be fitted to its start: there is too little padding in its last 30 s, or the disk refused (full, or a file this program may not write). The line says which. No packet is lost.",
+   "fix": "The test goes on. For \"Permission denied\", give the file to the program's account on the sender PC (sudo chown zeroloss: <file>). For a full disk, free some space; it is tried again at the next start. A file whose fit was cut off is not sent until it could be finished."
   },
   "ZL-TAB-019": {
    "what": "A tablet left the Wi-Fi it was kept on",

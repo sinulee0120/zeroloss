@@ -256,6 +256,19 @@ class DesktopLink:
                 if not run.stopped and run.stopping is None:
                     run.events.append(dict(e))
 
+    def say(self, code: str, level: str, text: str, clears: list[str]) -> bool:
+        """To the user with or without a job here (``tell`` goes with a job's report, and a
+        sender PC has none), 02 2-12 ``POST /v1/says``. False: the node did not answer."""
+        client = NodeClient("127.0.0.1", self.port, f"desktop-{self.desktop_id}", "node")
+        try:
+            client.command("/v1/says", 0, timeout_s=2.0, who="Agent Desktop",
+                           code=code, level=level, text=text, clears=clears)  # fmt: skip
+        except ZlError as e:
+            return e.code == "ZL-DSC-012"  # a node from before this route: never takes it
+        finally:
+            client.close()
+        return True
+
     @property
     def running_jobs(self) -> list[str]:
         with self._lock:

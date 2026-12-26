@@ -22,6 +22,7 @@ from agent.deployer.modules import Agent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 TEST_RUNNING = ("STARTING", "RUNNING", "STOPPING")  # node states in a test (INS-022)
+LOCAL_PORT = 10994  # the node's port for this PC's programs (core/node.py LOCAL_PORT)
 
 
 class ServiceControl:
@@ -95,9 +96,10 @@ class WindowsService(ServiceControl):
 
 class AgentLink(Agent):
     def __init__(self, service: ServiceControl, port: int = 10992, host: str = "127.0.0.1",
-                 come_back_s: float = 60.0) -> None:  # fmt: skip
+                 come_back_s: float = 60.0, local_port: int | None = None) -> None:  # fmt: skip
         self.service = service
         self.port = port
+        self.local_port = local_port  # where the node takes this PC's news (``tell``)
         self.host = host
         self.come_back_s = come_back_s
 
@@ -113,6 +115,22 @@ class AgentLink(Agent):
             conn.close()
         data = body.get("data") if isinstance(body, dict) and body.get("ok") else None
         return data if isinstance(data, dict) else None
+
+    def tell(self, news: dict[str, Any]) -> bool:
+        """02 2-12 ``POST /v1/says``: the node shows it to the user. False: it did not answer.
+        Any answer counts: a node from before this route says 404, and never will take it."""
+        if self.local_port is None:
+            return False
+        conn = http.client.HTTPConnection("127.0.0.1", self.local_port, timeout=2.0)
+        try:
+            conn.request("POST", "/v1/says", json.dumps({"params": news}),
+                         {"Content-Type": "application/json"})  # fmt: skip
+            conn.getresponse().read()
+            return True
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
 
     def busy(self) -> bool:
         h = self.health()

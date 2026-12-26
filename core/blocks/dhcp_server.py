@@ -54,7 +54,7 @@ def parse(data: bytes) -> Message | None:
     (xid,) = struct.unpack("!I", data[4:8])
     (flags,) = struct.unpack("!H", data[10:12])
     opts = _options(data[240:])
-    kind = opts.get(53, b"\0")[0]
+    kind = (opts.get(53) or b"\0")[0]  # a type with no byte is a broken packet
     return Message(
         op, xid, flags, socket.inet_ntoa(data[12:16]), data[28 : 28 + min(hlen, 16)][:6],
         kind, _ip(opts.get(50)), _ip(opts.get(54)),
@@ -142,6 +142,7 @@ class OneLeaseServer:
         self._probing, self._probe_at = False, float("-inf")
         self._gone_mac: str | None = None  # the holder found not answering
         self._warned: set[tuple[str, str]] = set()
+        self._said: set[str] = set()
         self._sock: socket.socket | None = None
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -185,14 +186,18 @@ class OneLeaseServer:
         while not self._halt.is_set():
             try:
                 data, _ = self._sock.recvfrom(1500)
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError):  # reset: Windows, as discovery.py
                 continue
             except OSError:
                 return
-            msg = parse(data)
-            if msg is None or msg.op != 1:
+            try:
+                msg = parse(data)
+                if msg is None or msg.op != 1:
+                    continue
+                reply = self.handle(msg)
+            except Exception as e:  # GAP-286: one request never ends the server
+                self._say_once("error", f"DHCP request not answered: {e!r}")
                 continue
-            reply = self.handle(msg)
             if reply is not None:
                 dest = msg.ciaddr if msg.ciaddr != "0.0.0.0" else self.reply_to
                 try:
@@ -307,15 +312,24 @@ class OneLeaseServer:
         except (OSError, ValueError, TypeError):
             return None
 
+    def _say_once(self, level: str, text: str) -> None:
+        if text not in self._said:
+            self._said.add(text)
+            self.on_event("ZL-SYS-008", level, {"text": text})
+
     def _save(self) -> None:
+        """The lease on disk is for a restart; the router gets its answer without it."""
         try:
             doc = json.loads(self.state_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             doc = {"schema_version": 1}
         doc["lease"] = asdict(self.lease) if self.lease else None
         tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc), encoding="utf-8")
-        os.replace(tmp, self.state_file)
+        try:
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+        except OSError as e:
+            self._say_once("warn", f"DHCP lease not saved: {e}")
 
 
 def _utc(t: datetime) -> str:

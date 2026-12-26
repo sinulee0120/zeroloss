@@ -28,6 +28,7 @@ LONG_RUN_S = 24 * 3600  # 13-ai-loop 3: long tests need --yes
 DEPLOY_TIMEOUT_S = 1080.0  # upload + install + node restart; a node update 15 min (06 11.5)
 INSTALL_LINUX_TIMEOUT_S = 1800.0  # upload, dpkg lock wait up to 10 min (INS-011), modules
 START_TIMEOUT_S = 12 * 3600  # a start may make videos first (iptv 1-1-2); stalls fail on the node
+STOP_TIMEOUT_S = 600.0  # the report of a long test is written before Stop answers
 VERDICT_EXIT = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}
 BAD_INPUT = {"ZL-DSC-012", "ZL-RUN-014"}
 UNREACHABLE = {"ZL-DSC-014", "ZL-INS-014"}  # node or its Deployer does not answer
@@ -449,7 +450,7 @@ def _dispatch(cli: Cli, args: argparse.Namespace) -> int:
     if args.cmd == "quit":
         return _quit(cli, args.wait)
     if args.cmd == "stop":
-        r = cli.command(f"{P}/stop", timeout_s=60)
+        r = cli.command(f"{P}/stop", timeout_s=STOP_TIMEOUT_S)
         if r.get("cancelled"):  # the start was making videos (USR-006)
             return cli.out(0, r, "Start cancelled; the sender PC goes on making the videos")
         return cli.out(VERDICT_EXIT.get(r["verdict"], 10), r, f"Stopped: {r['verdict']}")
@@ -792,10 +793,27 @@ def _run(cli: Cli, args: argparse.Namespace) -> int:
     while True:
         time.sleep(1)
         r = cli.client.get(f"{P}/status")["run"]
-        result = r.get("result")
-        if r["state"] in ("IDLE", "FAULT") and result and result.get("run_id") == run_id:
-            v = result["verdict"]
-            return cli.out(VERDICT_EXIT.get(v, 10), result, f"{run_id}: {v}")
+        result = r.get("result") or {}
+        if r.get("run_id") == run_id and r["state"] not in ("IDLE", "FAULT"):
+            continue
+        if result.get("run_id") != run_id:  # it ended with none, or another test runs since
+            result = _kept_result(cli, run_id, r)
+        v = result["verdict"]
+        return cli.out(VERDICT_EXIT.get(v, 10), result, f"{run_id}: {v}")
+
+
+def _kept_result(cli: Cli, run_id: str, run: dict[str, Any]) -> dict[str, Any]:
+    """A test that is over but whose result the service no longer shows: its report, else
+    why there is none (GAP-293: ``--wait`` waited for ever)."""
+    try:
+        return cli.client.get(f"{P}/report", run=run_id)
+    except ZlError as e:
+        if not e.code.endswith("RPT-008"):
+            raise
+    fault = run.get("fault") or {}
+    raise ZlError("CTL-007", "Report could not be made",
+                  str(fault.get("reason") or f"{run_id} ended without a report"),
+                  "Free some disk space, then press Retry report.")  # fmt: skip
 
 
 def _install_linux(cli: Cli, args: argparse.Namespace) -> int:

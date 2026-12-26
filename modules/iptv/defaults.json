@@ -500,7 +500,7 @@
         "lock": true,
         "available": true,
         "group": "Router Logger",
-        "help": "On: when the router loses a packet, a picture breaks or freezes, or jitter goes over the limit, ZeroLoss presses Start in the Router Logger program (in the background), lets it log for the record time, then presses Stop and waits until it has saved. Problems meanwhile are not logged again."
+        "help": "On: when the router loses a packet or sends packets out of order, a picture breaks or freezes, or jitter goes over the limit, ZeroLoss presses Start in the Router Logger program (in the background), lets it log for the record time, then presses Stop and waits until it has saved. Problems meanwhile are not logged again."
       }
     },
     "S-67": {

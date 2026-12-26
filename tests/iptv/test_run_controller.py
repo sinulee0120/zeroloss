@@ -17,7 +17,9 @@ from typing import Any
 import pytest
 
 from controller.devices import DeviceList
+from controller.problems import ProblemBoard
 from controller.run import RunController, RunState
+from core.blocks.capture_watch import CaptureWatch
 from core.events.bus import Event, EventBus
 from core.node import Node
 from core.protocol.client import NodeClient
@@ -236,7 +238,8 @@ def test_a_loop_error_that_breaks_the_report_too_is_never_left_half_way(
     lab: Any, hd_file: Path
 ) -> None:
     """CTL-010: when the report fails as well (the same cause), the PCs are stopped and
-    the run goes to FAULT for Reset All, never left in SAFE_STOP."""
+    the run goes to FAULT, never left in SAFE_STOP. It is owed like every report that could
+    not be made (CTL-007, GAP-292): [Retry report] makes it from what the PCs kept."""
     _, rc, events = lab
     rc.start(plan(hd_file, duration=600))
     time.sleep(2)
@@ -246,8 +249,18 @@ def test_a_loop_error_that_breaks_the_report_too_is_never_left_half_way(
 
     rc._pull_summaries = broken
     assert wait_state(rc, RunState.FAULT, 30), rc.state
-    assert [e.code for e in events].count("ZL-CTL-010") == 2
+    end = time.monotonic() + 10
+    while not any(e.code == "ZL-CTL-007" for e in events) and time.monotonic() < end:
+        time.sleep(0.2)
+    assert [e.code for e in events].count("ZL-CTL-010") == 1
+    (owed,) = [e for e in events if e.code == "ZL-CTL-007"]
+    assert owed.data["choose"] == "retry_report"
     assert not tsp_running()
+    assert rc.retry_report(str(rc.run_id)) == "recovered"
+    r = rc.result
+    assert r is not None and r["verdict"] == "INCOMPLETE", r
+    assert r["verdict_reason"] == "internal_error: RuntimeError"
+    assert (rc.reports_dir / str(rc.run_id) / "report.html").is_file()
 
 
 def test_a_report_that_cannot_be_made_does_not_leave_the_run_reporting(
@@ -655,6 +668,8 @@ def test_killed_player_does_not_touch_the_measurement(lab: Any, hd_file: Path) -
     secs = [json.loads(x) for x in raw if '"type": "s"' in x or '"type":"s"' in x]
     assert [s["e"] for s in secs] == list(range(len(secs)))  # no second missing
     assert any(s.get("prs") == 1 for s in secs)  # restart recorded
+    assert "restarted 1 time" in r["devices"][0]["playback_note"]  # and reported (GAP-305)
+    assert "restarted 1 time" in (rc.reports_dir / run_id / "report.html").read_text("utf-8")
     assert not player_running()
 
 
@@ -868,6 +883,42 @@ def test_disk_full_on_a_node_ends_the_test_with_a_report(lab: Any, hd_file: Path
     r = rc.result
     assert r is not None and r["verdict"] == "INCOMPLETE", r
     assert r["verdict_reason"] == "disk_low: local"
+    assert not tsp_running() and not player_running()
+
+
+def test_low_memory_and_a_capture_tool_in_a_whole_test(lab: Any, hd_file: Path) -> None:
+    """09 SYS-001, RCV-013 (GAP-318): Wireshark on the test PC and little memory make its
+    box yellow; memory nearly gone ends the whole test in order, with its report."""
+    node, rc, events = lab
+    free = {"pct": 50.0}
+    node.mem_free_pct = lambda: free["pct"]
+    node.memory_watch.every_s = 0.5
+    node.capture_watch = CaptureWatch(lambda: {"wireshark"})
+    node.disk_check_s = 0.2  # the watch loop's step
+    board = ProblemBoard()  # as the service has it (controller/service.py)
+    rc.bus.subscribe(board)
+    rc._problems_report = board.run_report
+    rc.start(plan(hd_file, duration=600))
+    free["pct"] = 12.0
+    end = time.monotonic() + 15
+    while not any(e.code == "ZL-SYS-001" for e in events) and time.monotonic() < end:
+        time.sleep(0.1)
+    time.sleep(2)
+    assert rc.state is RunState.RUNNING  # a warning only
+    free["pct"] = 3.0
+    assert wait_state(rc, RunState.IDLE, timeout_s=30)
+    r = rc.result
+    assert r is not None and r["verdict"] == "INCOMPLETE", r
+    assert r["verdict_reason"] == "memory_low: local"
+    (cell,) = r["devices"][0]["cells"]
+    assert cell["color"] == "yellow", cell
+    assert any(x.startswith("PC low on memory for") for x in cell["reasons"]), cell
+    assert any(x.startswith("capture tool running for") for x in cell["reasons"]), cell
+    (memory,) = [p for p in r["problems"] if p["code"] == "ZL-SYS-001"]
+    assert memory["level"] == "error" and "3% free (top: " in memory["what"]
+    page = (rc.reports_dir / str(r["run_id"]) / "report.html").read_text(encoding="utf-8")
+    assert "External capture tool was running on local from 0m" in page
+    assert "memory low: local" in page
     assert not tsp_running() and not player_running()
 
 

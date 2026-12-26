@@ -170,6 +170,27 @@ def test_random_reports_keep_the_rules(tmp_path: Path) -> None:
             stalled = now_stalled
 
 
+def test_a_status_answer_cut_off_is_no_status(tmp_path: Path) -> None:
+    """GAP-299: VLC killed in the middle of its answer ended the reader thread: no more
+    playback values, and a player that crashed was never started again."""
+    import socket
+    import threading
+
+    p, _ = fake(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+
+        def serve() -> None:
+            with srv.accept()[0] as c:
+                c.recv(4096)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n<root>")
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        p._port, p._auth = srv.getsockname()[1], "Basic x"
+        assert p._status() is None
+        t.join(5)
+
+
 def test_vlc_arguments() -> None:
     cfg = PlayerConfig("rtp://@239.1.1.1:5004", Path("/w"), nic="eth1", buffer_ms=1500)
     argv = pl.vlc_argv(cfg, 1234, "pw", Path("/w/scene"))

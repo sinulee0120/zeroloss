@@ -117,3 +117,26 @@ def test_a_connection_windows_aborted_is_retried_once(
     monkeypatch.setattr(http.client.HTTPConnection, "request", aborted_once)
     assert c.get("/v1/health")["boot_id"]  # answered on a fresh connection
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("cut", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{\"ok\"",
+                                 b"garbage\r\n\r\n"])  # fmt: skip
+def test_an_answer_that_is_cut_off_is_a_node_that_does_not_answer(cut: bytes) -> None:
+    """GAP-299: a node ended in the middle of its answer raised http.client's own error: a
+    Reset All or a stop broke off there and the PCs after it were never told."""
+    import threading
+
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+
+        def serve() -> None:
+            for _ in range(2):  # the one fresh retry
+                with srv.accept()[0] as c:
+                    c.recv(4096)
+                    c.sendall(cut)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        with pytest.raises(ZlError) as e:
+            NodeClient("127.0.0.1", srv.getsockname()[1], "boot-1").get("/v1/health")
+        assert e.value.code == "ZL-DSC-014"
+        t.join(5)

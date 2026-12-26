@@ -256,7 +256,7 @@ sudo bash zeroloss-sample-video.sh</pre></li>
 <p>ZeroLoss가 자동으로 하는 일이 안 되면, 먼저 화면의 버튼을 쓰고, 그래도 안 되면 오른쪽 칸처럼 손으로 합니다. 어느 경우든 시험은 다시 [Start]할 수 있습니다.</p>
 <table>
 <tr><th>보이는 것</th><th>먼저 (버튼)</th><th>손으로</th></tr>
-<tr><td>송신 PC가 ○ (Cannot reach) — 이 PC에서 10.0.0.x로 가는 길이 없음</td><td>Action Required의 <b>[Add the route]</b> → Windows가 물으면 [예]</td><td>관리자 명령 프롬프트에서 <code>route add 10.0.0.0 mask 255.255.255.0 192.168.45.1</code> (끝의 주소 = 이 PC 랜카드의 공유기 주소). 재부팅하면 다시 해야 합니다</td></tr>
+<tr><td>송신 PC가 ○ (Cannot reach)이고 Action Required에 [Add the route]가 나옴 — 이 PC 랜카드에 예전 공유기로 가는 경로가 남아 있음</td><td>Action Required의 <b>[Add the route]</b> → Windows가 물으면 [예] (창이 안 보이면 작업 표시줄에서 깜박이는 방패를 누르기)</td><td>관리자 명령 프롬프트에서 <code>route delete 10.0.0.0</code> (송신 PC 주소가 100.64.0.x면 <code>route delete 100.64.0.0</code>). 또는 이 PC를 다시 켜기</td></tr>
 <tr><td>"… has build …" (PC마다 버전이 다름)</td><td><b>[Update PCs]</b></td><td>그 PC로 <code>C:\Program Files\ZeroLoss\Controller\packages</code> 폴더의 .deb 파일을 옮겨, 그 폴더의 터미널에서 <code>sudo apt install ./zeroloss-agent_*.deb</code></td></tr>
 <tr><td>랜카드 속도가 원래대로 안 돌아옴 (Action Required "Put a card setting back by hand")</td><td>손으로 고친 뒤 <b>[Fixed, check again]</b> (그냥 계속하려면 [Continue anyway])</td><td>Windows: 장치 관리자 → 네트워크 어댑터 → 그 카드 → 고급 → 속도 및 이중 = <b>자동 협상</b>. 리눅스: <code>sudo ethtool -s 카드이름 autoneg on</code>. 또는 그 랜선을 뽑았다 다시 꽂기</td></tr>
 <tr><td>Wi-Fi 설정(폭·모드)이 원래대로 안 돌아옴 (같은 창)</td><td>손으로 고친 뒤 <b>[Fixed, check again]</b></td><td>Windows: 장치 관리자 → 네트워크 어댑터 → 그 Wi-Fi 카드 → 고급 → 채널 폭·무선 모드 = 원래 값(보통 <b>자동</b>). 리눅스: Wi-Fi를 껐다 켜기</td></tr>

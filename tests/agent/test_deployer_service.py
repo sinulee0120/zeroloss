@@ -165,6 +165,35 @@ def test_silent_node_is_restarted_with_a_note(dep: Any) -> None:
     assert h["agent"]["responding"] and h["agent"]["restarts"] == 1
 
 
+def test_a_silent_node_is_restarted_on_a_full_disk_too(
+    dep: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-284: the note for the node could not be written: the watch thread ended there."""
+    d, node, c = dep
+    end = time.monotonic() + 5
+    while not c.call("GET", "/v1/deployer/health")["data"]["agent"]["responding"]:
+        assert time.monotonic() < end
+        time.sleep(0.1)
+    real = Path.open
+
+    def full(self: Path, mode: str = "r", *a: Any, **k: Any) -> Any:
+        if "w" in mode or "a" in mode:
+            raise OSError(28, "No space left on device")
+        return real(self, mode, *a, **k)
+
+    monkeypatch.setattr(Path, "open", full)
+    for n in (1, 2):  # and the watch goes on after it
+        node.answering = False
+        end = time.monotonic() + 15
+        while node.restarts < n:
+            assert time.monotonic() < end
+            time.sleep(0.1)
+        assert not (d.layout.data_dir / "restart-note.json").exists()
+        while not c.call("GET", "/v1/deployer/health")["data"]["agent"]["responding"]:
+            assert time.monotonic() < end
+            time.sleep(0.1)
+
+
 def test_no_restart_while_installing(dep: Any) -> None:
     """The Deployer's own restarts during an install are not a hang."""
     d, node, _ = dep
@@ -254,4 +283,33 @@ def test_a_node_still_starting_is_not_killed(tmp_path: Path) -> None:
         finally:
             d.stop()
     finally:
+        node.close()
+
+
+def test_the_node_watch_outlives_a_failed_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-284 (2026-12-25 audit): an error while holding updates (a full disk) ended the
+    watch thread: a hung node was never restarted again."""
+    node = FakeNode()
+    d = Deployer(Layout(tmp_path / "data", tmp_path / "mods"),
+                 AgentLink(node, node.port, come_back_s=5), "127.0.0.1", 0,
+                 build="20260925.1200", poll_s=0.02)  # fmt: skip
+    said: list[str] = []
+    d.log = lambda level, text: said.append(text)  # type: ignore[method-assign]
+    n = [0]
+
+    def broken(*_: object) -> None:
+        n[0] += 1
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(d.update_hold, "seen", broken)
+    d.start()
+    try:
+        end = time.monotonic() + 5
+        while n[0] < 3 and time.monotonic() < end:
+            time.sleep(0.02)
+        assert n[0] >= 3 and sum("No space left" in t for t in said) == 1
+    finally:
+        d.stop()
         node.close()

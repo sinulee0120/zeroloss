@@ -325,6 +325,27 @@ def test_role_on_picks_the_one_free_wired_nic_and_off_undoes_it(tmp_path: Path) 
     assert json.loads((tmp_path / "wan-lease.json").read_text(encoding="utf-8"))["lease"] is None
 
 
+def test_the_address_is_noted_before_it_is_set(tmp_path: Path) -> None:
+    """GAP-298: noted after: a full disk (or a crash in between) left 10.0.0.1 on the PC for
+    good, because turning the role off found no note of it."""
+    pc = FakePC(tmp_path, {"enp1s0": {}})
+    note = tmp_path / "wan-lease.json"
+    noted: list[Any] = []
+
+    def run(argv: list[str], timeout_s: float) -> tuple[int, str]:
+        if argv[:3] == ["ip", "addr", "add"]:
+            noted.append(json.loads(note.read_text(encoding="utf-8"))["added_ip"])
+        return FakePC.run(pc, argv, timeout_s)
+
+    pc.run = run  # type: ignore[method-assign]
+    isp = pc.isp(tmp_path)
+    assert isp.set(True)["state"] == "ready" and noted == [SERVER]
+    isp.set(False)
+    pc.run = lambda argv, timeout_s: (2, "Operation not permitted")  # type: ignore[method-assign]
+    assert pc.isp(tmp_path).set(True)["state"] == "error"  # refused: nothing to undo
+    assert json.loads(note.read_text(encoding="utf-8"))["added_ip"] is None
+
+
 def test_two_candidates_wait_and_tell_once_then_a_set_nic_works(tmp_path: Path) -> None:
     pc = FakePC(tmp_path, {"enp1s0": {}, "enp2s0": {}})
     isp = pc.isp(tmp_path)
@@ -766,3 +787,52 @@ def test_a_node_without_a_config_file_has_the_default_range(tmp_path: Path) -> N
     assert isp.server == SERVER and isp.lease_ip == LEASE_IP and isp.status()["net"] == SERVER
     (tmp_path / "agent.json").write_text("{damaged", encoding="utf-8")
     assert isp.server == SERVER
+
+
+def test_a_broken_packet_or_a_full_disk_never_ends_the_dhcp_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-286 (2026-12-25 audit): one packet whose message type had no byte ended the
+    thread; so did a lease that could not be written. The router's WAN address then ran
+    out, which looks like the router's own fault."""
+    srv, sp, cp, events = server(tmp_path)
+    c = Client(cp)
+    try:
+        broken = bytearray(d.packet(1, 7, 0x8000, DUT, d.DISCOVER))
+        broken[241] = 0  # option 53 with length 0
+        assert d.parse(bytes(broken)) is not None
+        c.s.sendto(bytes(broken), ("127.0.0.1", sp))
+
+        def full(*_: Any, **__: Any) -> int:
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(Path, "write_text", full)
+        for _ in range(2):
+            ack = c.ask(sp, DUT, d.REQUEST, req=ip("10.0.0.100"), sid=ip("10.0.0.1"))
+            assert ack is not None and ack.kind == d.ACK
+        assert sum("not saved" in text for _, text in events) == 1  # said once
+    finally:
+        srv.stop()
+        c.close()
+
+
+def test_an_error_in_a_step_never_ends_the_isp_role(tmp_path: Path) -> None:
+    """GAP-286: the role's thread watches the link and the address for days."""
+    pc = FakePC(tmp_path, {"enp1s0": {"mac": "aa:bb:cc:00:00:01"}})
+    isp = pc.isp(tmp_path, retry_s=0.01)
+    n = [0]
+
+    def broken() -> None:
+        n[0] += 1
+        raise OSError(28, "No space left on device")
+
+    isp._check_requests = broken  # type: ignore[method-assign]
+    isp.start()
+    try:
+        end = time.monotonic() + 5
+        while n[0] < 3 and time.monotonic() < end:
+            time.sleep(0.01)
+        assert n[0] >= 3
+        assert sum("No space left" in t for _, t in pc.events) == 1
+    finally:
+        isp.close()

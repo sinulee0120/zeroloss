@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import http.client
 import json
 import re
 import shlex
@@ -41,14 +42,18 @@ TAP_LOOKS = 3  # GAP-242: the Wi-Fi list is read this many times, scrolled in be
 TAP_SETTLE_S = 2.0  # ... after Settings opened or the list scrolled
 UI_DUMP = "/sdcard/zl-ui.xml"
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+SCANS_PAUSED = "scans-paused.json"  # the apps paused on each tablet, to put back
 WIFI_HELD = "wifi-held.json"  # what hold_wifi changed on each tablet, to put back
+RECEIVING = "receiving.json"  # the tablets told to receive and not, for sure, to stop
 # what a tablet's evidence keeps of its own log (receiverPC 2026-12-05, measured on
 # tablet-2): the 3-s Wi-Fi samples (their tag carries an instance id, so a tag filter
 # misses them), the supplicant, Wi-Fi watchdog, power, doze and app kills or starts.
-# Matched on the tablet: ~75 kB for 10 min, ~3.5 s of adb time (off the measuring path)
+# Matched on the tablet: ~75 kB for 10 min, ~3.5 s of adb time (off the measuring path).
+# GAP-322: PacketTracker (Samsung) has the router's questions for an address (ARP) that
+# came in: 25 to 100 lines in 5 min
 LOG_MATCH = ("L2ConnectedState screen=|wpa_supplicant|WifiConnectivityMonitor|"
              "PowerManagerService|DeviceIdleController|Force stopping|Start proc|"
-             "disconnect|roam")  # fmt: skip
+             "disconnect|roam|PacketTracker")  # fmt: skip
 LOG_BACK_S = 300  # the log of the last 5 min, by the tablet's own clock
 # cmd wifi set-network-selection-config <screen off> <screen on> -a <0 none, 2 off>: the
 # sufficiency checks stay on, the selection while associated is off for the test
@@ -222,12 +227,17 @@ def parse_saved_security(out: str, ssid: str) -> str | None:
     return None
 
 
+HIDDEN_BSSID = "02:00:00:00:00:00"  # what Android says instead of telling it
+
+
 def parse_wifi_status(out: str) -> dict[str, Any]:
-    """``cmd wifi status``: {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": "TV"}
-    (what it says; "ssid" None when on no network)."""
+    """``cmd wifi status``: {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": "TV",
+    "bssid": "02:00:5e:00:00:01"} (what it says; "ssid" None when on no network)."""
     got: dict[str, Any] = {"ssid": parse_ssid(out)}
     if m := re.search(r"Wi-Fi standard: (\w+)", out):
         got["std"] = m.group(1)
+    if (m := re.search(r"\bBSSID: ([0-9A-Fa-f:]{17})", out)) and m.group(1) != HIDDEN_BSSID:
+        got["bssid"] = m.group(1).lower()
     if m := re.search(r"Frequency: (\d+)MHz", out):
         got["freq"] = int(m.group(1))
     if m := re.search(r"Rx Link speed: (\d+)Mbps", out):
@@ -319,6 +329,7 @@ class Tablets:
         self._ports: dict[str, int] = {}
         self._scanned: dict[str, float] = {}  # serial -> when it was last asked to scan
         self._lock = threading.Lock()
+        self._notes = threading.Lock()  # a note file is read and written again by several
 
     # ------------------------------------------------------------------ reading
 
@@ -366,6 +377,13 @@ class Tablets:
                 d["api"] = None
                 d["why"] = "" if "not answering" in e.why else e.why
         return d
+
+    def address(self, serial: str) -> str | None:
+        """The tablet's address on its Wi-Fi now; None: it has none, or cannot be asked."""
+        try:
+            return self._ip(serial)
+        except AdbError:
+            return None
 
     def _ip(self, serial: str) -> str | None:
         return parse_ipv4(self.adb.shell(serial, ["ip", "-f", "inet", "addr", "show", "wlan0"]))
@@ -524,51 +542,82 @@ class Tablets:
                 self.adb.unforward(serial, extra)
         return mine[0] if mine else None
 
-    # ------------------------------------------------------------------ timer scans (TAB-018)
+    # ------------------------------------------------------------------ what to undo
 
-    @property
-    def _held_file(self) -> Path:
-        return self.apk.parent / "scans-paused.json"  # what to put back, also after a crash
-
-    def _held(self) -> dict[str, builtins.list[str]]:
+    def _noted(self, name: str) -> dict[str, Any]:
+        """{serial: what to undo on it}, also what a crash of this program left."""
         try:
-            got = json.loads(self._held_file.read_text(encoding="utf-8"))
+            got = json.loads((self.apk.parent / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return (
-            {str(k): [str(x) for x in v] for k, v in got.items()} if isinstance(got, dict) else {}
-        )
+        return got if isinstance(got, dict) else {}
 
-    def _keep_held(self, held: dict[str, builtins.list[str]]) -> None:
-        held = {k: v for k, v in held.items() if v}
-        try:
-            if held:
-                self._held_file.parent.mkdir(parents=True, exist_ok=True)
-                self._held_file.write_text(json.dumps(held), encoding="utf-8")
-            else:
-                self._held_file.unlink(missing_ok=True)
-        except OSError:
-            pass  # the put-back still runs at the end of this test
+    def _note(self, name: str, serial: str, value: Any) -> None:
+        """One tablet's entry (nothing to undo: taken out). The file is whole or as it was,
+        and OSError is raised: a full disk emptied it and said nothing, so the tablet kept
+        what the test had changed on it (GAP-298)."""
+        f = self.apk.parent / name
+        with self._notes:
+            held = {k: v for k, v in {**self._noted(name), serial: value}.items() if v}
+            if not held:
+                f.unlink(missing_ok=True)
+                return
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_name(name + ".tmp")
+            tmp.write_text(json.dumps(held), encoding="utf-8")
+            tmp.replace(f)
+
+    # ------------------------------------------------------------------ receiving (GAP-300)
+
+    def start_receiving(self, serial: str, params: dict[str, Any]) -> None:
+        """The app told to receive, noted first: one that did not hear the stop (its cable
+        out, an answer lost, this program killed) received on for good, and the router sent
+        it the channel in later tests it had no part in."""
+        with contextlib.suppress(OSError):  # not noted: the stop at the end still tells it
+            self._note(RECEIVING, serial, True)
+        self.call(serial, "POST", "/v1/receiver/start", params)
+
+    def stop_receiving(self, serial: str) -> None:
+        self.call(serial, "POST", "/v1/receiver/stop")
+        with contextlib.suppress(OSError):  # still noted: only told once more
+            self._note(RECEIVING, serial, None)
+
+    def stop_left_receiving(self) -> builtins.list[dict[str, Any]]:
+        """Reset All, a restart of this program: the ones still noted are told to stop."""
+        out = []
+        for sn in self._noted(RECEIVING):
+            try:
+                if self.app_running(sn):
+                    self.stop_receiving(sn)
+                else:  # it receives nothing then
+                    with contextlib.suppress(OSError):
+                        self._note(RECEIVING, sn, None)
+                out.append({"what": f"{sn} receiving", "ok": True, "detail": "stopped"})
+            except TabletError as e:
+                out.append({"what": f"{sn} receiving", "ok": False, "detail": e.why})
+        return out
+
+    # ------------------------------------------------------------------ timer scans (TAB-018)
 
     def pause_timer_scans(self, serial: str) -> builtins.list[str]:
         """Pause the apps that scan on a timer (only those enabled now; a person's own
         choice to have one off stays theirs). Returns what was paused."""
-        held = self._held()
-        paused = list(held.get(serial, []))
+        paused = [str(p) for p in self._noted(SCANS_PAUSED).get(serial) or []]
         for pkg in TIMER_SCANNERS:
             try:
                 enabled = self.adb.shell(serial, ["pm", "list", "packages", "-e", pkg])
                 if f"package:{pkg}" not in enabled.split() or pkg in paused:
                     continue
-                paused.append(pkg)  # recorded first: a crash in between still puts it back
-                held[serial] = paused
-                self._keep_held(held)
+                try:  # recorded first: a crash in between still puts it back
+                    self._note(SCANS_PAUSED, serial, [*paused, pkg])
+                except OSError as e:  # never paused with no record of it
+                    raise AdbError("record what to put back", str(e)) from e
                 said = self.adb.shell(serial, ["pm", "disable-user", "--user", "0", pkg])
                 if "disabled-user" not in said:  # e.g. "Cannot disable a protected package"
-                    paused.remove(pkg)
-                    held[serial] = paused
-                    self._keep_held(held)
+                    with contextlib.suppress(OSError):  # else only enabled once more
+                        self._note(SCANS_PAUSED, serial, paused)
                     raise AdbError("pm disable-user", said or "no answer")
+                paused.append(pkg)
             except AdbError as e:
                 raise TabletError("pause the timer Wi-Fi scan", e.why,
                                   "The test goes on; that tablet may lose a few seconds "
@@ -577,42 +626,26 @@ class Tablets:
 
     def resume_timer_scans(self, serial: str | None = None) -> builtins.list[dict[str, Any]]:
         """Put back what this program paused: one tablet, or all (Reset All, a restart)."""
-        held = self._held()
+        noted = self._noted(SCANS_PAUSED)
         out = []
-        for sn in [serial] if serial else list(held):
+        for sn in [sn for sn in noted if serial in (None, sn)]:
             left = []
-            for pkg in held.get(sn, []):
+            for pkg in [str(p) for p in noted[sn] or []]:
                 try:
                     self.adb.shell(sn, ["pm", "enable", pkg])
                     out.append({"what": f"{sn} {pkg}", "ok": True, "detail": "put back"})
                 except AdbError as e:
                     left.append(pkg)
                     out.append({"what": f"{sn} {pkg}", "ok": False, "detail": e.why})
-            held[sn] = left
-        self._keep_held(held)
+            with contextlib.suppress(OSError):  # still recorded: only put back once more
+                self._note(SCANS_PAUSED, sn, left)
         return out
 
     # ------------------------------------------------------------------ Wi-Fi held (TAB-019)
 
-    def _wifi_held(self) -> dict[str, dict[str, Any]]:
-        try:
-            got = json.loads((self.apk.parent / WIFI_HELD).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return {str(k): v for k, v in got.items() if isinstance(v, dict)} if isinstance(
-            got, dict) else {}  # fmt: skip
-
-    def _keep_wifi_held(self, held: dict[str, dict[str, Any]]) -> None:
-        f = self.apk.parent / WIFI_HELD
-        held = {k: v for k, v in held.items() if v.get("ipreach") or v.get("selection")}
-        try:
-            if held:
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text(json.dumps(held), encoding="utf-8")
-            else:
-                f.unlink(missing_ok=True)
-        except OSError:
-            pass  # the put-back still runs at the end of this test
+    def _note_wifi(self, serial: str, h: dict[str, Any]) -> None:
+        changed = h.get("ipreach") or h.get("selection")
+        self._note(WIFI_HELD, serial, h if changed else None)
 
     def hold_wifi(self, serial: str, ssid: str) -> builtins.list[str]:
         """Keep the tablet on ``ssid`` for the test (2026-10-31 user: "설정에서 내가 일부러
@@ -630,8 +663,7 @@ class Tablets:
         except AdbError as e:
             raise TabletError("read the Wi-Fi reachability setting", e.why) from e
         self._keep_last_wifi(serial, ssid)
-        held = self._wifi_held()
-        h: dict[str, Any] = {**held.get(serial, {}), "ssid": ssid}
+        h: dict[str, Any] = {**(self._noted(WIFI_HELD).get(serial) or {}), "ssid": ssid}
         changed = []
         steps = [("ipreach", ["set-ipreach-disconnect", "disabled"], "ipreach disconnect off")]
         if state != "enabled":
@@ -640,23 +672,27 @@ class Tablets:
         steps.append(("selection", [*SELECTION, "2"], "no switching to another saved network"))
         for key, args, said in steps:
             h[key] = True if key == "selection" else "enabled"
-            held[serial] = h
-            self._keep_wifi_held(held)  # recorded before it is changed
+            try:
+                self._note_wifi(serial, h)  # recorded before it is changed, else not changed
+            except OSError as e:
+                raise TabletError("keep the tablet on its Wi-Fi",
+                                  f"what to put back cannot be recorded: {e}") from e  # fmt: skip
             try:
                 self.adb.shell(serial, ["cmd", "wifi", *args])
             except AdbError as e:
                 h.pop(key)
-                self._keep_wifi_held(held)
+                with contextlib.suppress(OSError):  # else only put back once more
+                    self._note_wifi(serial, h)
                 raise TabletError("keep the tablet on its Wi-Fi", e.why) from e
             changed.append(said)
         return changed
 
     def release_wifi(self, serial: str | None = None) -> builtins.list[dict[str, Any]]:
         """Put back what hold_wifi changed: one tablet, or all (Reset All, a restart)."""
-        held = self._wifi_held()
+        noted = self._noted(WIFI_HELD)
         out = []
-        for sn in [serial] if serial else list(held):
-            h = held.get(sn) or {}
+        for sn in [sn for sn in noted if serial in (None, sn)]:
+            h = dict(noted[sn] or {})
             for key, args, what in (
                 ("ipreach", ["set-ipreach-disconnect", "enabled"], "ipreach disconnect"),
                 ("selection", [*SELECTION, "0"], "network selection"),
@@ -669,29 +705,19 @@ class Tablets:
                     out.append({"what": f"{sn} {what}", "ok": True, "detail": "put back"})
                 except AdbError as e:
                     out.append({"what": f"{sn} {what}", "ok": False, "detail": e.why})
-        self._keep_wifi_held(held)
+            with contextlib.suppress(OSError):  # still recorded: only put back once more
+                self._note_wifi(sn, h)
         return out
 
     # ------------------------------------------------------------------ the tap (GAP-242)
 
     def _keep_last_wifi(self, serial: str, ssid: str) -> None:
-        f = self.apk.parent / WIFI_LAST
-        try:
-            got = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            got = {}
-        got = {**(got if isinstance(got, dict) else {}), serial: ssid}
         with contextlib.suppress(OSError):
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps(got), encoding="utf-8")
+            self._note(WIFI_LAST, serial, ssid)
 
     def last_wifi(self, serial: str) -> str | None:
         """The network this tablet was last held on in a test (TAB-019), None if never."""
-        try:
-            got = json.loads((self.apk.parent / WIFI_LAST).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        ssid = got.get(serial) if isinstance(got, dict) else None
+        ssid = self._noted(WIFI_LAST).get(serial)
         return str(ssid) if ssid else None
 
     def _ui(self, serial: str) -> str:
@@ -937,12 +963,12 @@ def _http(port: int, method: str, path: str, params: dict[str, Any] | None) -> A
     except urllib.error.HTTPError as e:  # the app said no: its own words, no retry
         try:
             err = json.loads(e.read() or b"{}").get("error", {})
-        except ValueError:
+        except (OSError, http.client.HTTPException, ValueError):
             err = {}
         raise TabletError("tablet app", str(err.get("why") or err.get("what") or e),
                           str(err.get("fix") or "")) from e  # fmt: skip
-    except (OSError, ValueError) as e:
-        raise _NoAnswer(str(e)) from e
+    except (OSError, http.client.HTTPException, ValueError) as e:  # cut off too (GAP-299)
+        raise _NoAnswer(str(e) or type(e).__name__) from e
     if not answer.get("ok", False):
         err = answer.get("error") or {}
         raise TabletError("tablet app", str(err.get("why") or err), str(err.get("fix") or ""))

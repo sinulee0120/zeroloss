@@ -822,6 +822,18 @@ def test_fault_screen_says_what_stopped_and_offers_reset(win: tuple[MainWindow, 
     assert not w.g_fault.isVisibleTo(w)
 
 
+def test_a_stop_without_a_report_says_what_to_do(win: tuple[MainWindow, Fakes]) -> None:
+    """GAP-293: "Stop did not finish ... the test may still be running" hid the only useful
+    words (free some disk space, then Retry report)."""
+    w, f = win
+    err = {"code": "ZL-CTL-007", "what": "Report could not be made", "why": "No space left",
+           "fix": "Free some disk space, then press Retry report."}  # fmt: skip
+    feed(w, ("done", Done("stop", False, {}, err)))
+    assert f.told[-1] == "No space left\n\nFree some disk space, then press Retry report."
+    feed(w, ("done", Done("stop", False, {}, {**err, "code": "ZL-DSC-014"})))
+    assert f.told[-1].startswith("Stop did not finish: Report could not be made.")
+
+
 def test_source_video_is_on_the_test_area_without_advanced(win: tuple[MainWindow, Fakes]) -> None:
     """11-ui 1.10 GAP-115: the movie is picked on the Test area under Video quality — the
     user did not find it inside Advanced. Picking one writes S-48 for that channel."""

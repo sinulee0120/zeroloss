@@ -37,7 +37,9 @@ SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 
 
 def tc(*args: str, check: bool = True) -> str:
-    out = subprocess.run(["tc", *args], capture_output=True, text=True, check=check)
+    out = subprocess.run(
+        ["tc", *args], capture_output=True, text=True, errors="replace", check=check
+    )
     return out.stdout
 
 

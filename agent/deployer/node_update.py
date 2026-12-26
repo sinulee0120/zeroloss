@@ -77,7 +77,8 @@ class Launcher:
 
     def fields(self, deb: Path, name: str = "") -> dict[str, str]:
         done = subprocess.run(["dpkg-deb", "-f", str(deb), "Package", "Version"],
-                              capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+                              capture_output=True, text=True,
+                              errors="replace", timeout=60, check=False)  # fmt: skip
         if done.returncode != 0:
             raise damaged(f"dpkg-deb cannot read it: {done.stderr.strip()[-200:]}")
         out = {}
@@ -89,7 +90,9 @@ class Launcher:
     def launch(self, job_id: str, deb: Path, log: Path, status: Path) -> None:
         argv = ["systemd-run", f"--unit=zeroloss-update-{job_id}", "--collect", "--quiet", "--",
                 "/bin/sh", "-c", self.script, "sh", str(deb), str(log), str(status)]  # fmt: skip
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        done = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=60, check=False
+        )
         if done.returncode != 0:
             raise DeployError(
                 "INS-028", "The install could not be started",
@@ -99,7 +102,8 @@ class Launcher:
 
     def running(self, job_id: str) -> bool:
         done = subprocess.run(["systemctl", "is-active", f"zeroloss-update-{job_id}.service"],
-                              capture_output=True, text=True, timeout=30, check=False)  # fmt: skip
+                              capture_output=True, text=True,
+                              errors="replace", timeout=30, check=False)  # fmt: skip
         return done.stdout.strip() in ("active", "activating", "deactivating")
 
 

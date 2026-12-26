@@ -9,17 +9,21 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from core.blocks.link_monitor import about_wifi
+from core.blocks.udp_receiver import Packet
 from core.events.bus import Event, EventBus
-from core.lifecycle.state_flow import State
+from core.lifecycle.state_flow import State, StateFlow
 from core.protocol.envelope import ZlError
 from modules.iptv.receiver.session import ReceiverConfig, ReceiverSession
 from modules.iptv.rtp_synth import NS_PER_S, datagrams
+from modules.iptv.run import on_test_nic, trouble_of
 from tests.blocks.test_udp_receiver import multicast_works
 
 pytestmark = pytest.mark.skipif(not multicast_works(), reason="no multicast route")
@@ -288,6 +292,74 @@ def test_the_warm_up_waits_for_steady_playback(tmp_path: Path, bus: Any) -> None
     assert got == [False] * sm.SETTLE_MAX_S + [True]  # a PC that never plays cleanly
 
 
+class NoPicture:
+    """A player that runs and never shows a picture."""
+
+    first_frame = False
+
+    def __init__(self, *_: Any) -> None:
+        self.flow = StateFlow("player")
+
+    def start(self) -> None:
+        self.flow.move(State.STARTING)
+        self.flow.move(State.RUNNING)
+
+    def stop(self) -> None:
+        self.flow.move(State.STOPPING)
+        self.flow.move(State.IDLE)
+
+    def data_flowing(self, on: bool) -> None:
+        pass
+
+    def take_second(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(pb="none", record_keys=lambda: {"pb": "none"})
+
+
+def test_a_player_without_a_picture_is_rcv_019(
+    tmp_path: Path, bus: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-304 (09 RCV-019, 10 "재생기가 안 켜짐" 3): the channel came whole, the player ran and
+    showed nothing. It was RUN-009, and beside other receivers the Controller went on
+    without this PC and said it received nothing."""
+    from modules.iptv.receiver import session as sm
+
+    monkeypatch.setattr(sm, "make_player", NoPicture)
+    b, events = bus
+    port = next(_ports)
+    s = session(tmp_path, b, port, warmup_max_s=5, playback={"player": "mpv"})
+    with Sender(port, 9):
+        s.start()
+        assert wait_state(s, State.IDLE)
+    errors = [e for e in events if e.level == "error"]
+    assert [e.code for e in errors] == ["ZL-RCV-019"]
+    assert errors[0].text.startswith("Player did not start: no picture")
+    assert errors[0].data["unmet"] == ["first_frame"]
+
+
+def test_only_the_picture_missing_makes_it_the_players(tmp_path: Path, bus: Any) -> None:
+    from types import SimpleNamespace
+
+    from modules.iptv.receiver.analyzer import Startup
+
+    s = session(tmp_path, bus[0], next(_ports), playback={"player": "mpv"})
+    dark, shown = SimpleNamespace(first_frame=False), SimpleNamespace(first_frame=True)
+
+    def code(first_packet_s: float | None, *unmet: str, player: Any = dark) -> str:
+        ns = None if first_packet_s is None else int(first_packet_s * NS_PER_S)
+        s.player = player
+        a = SimpleNamespace(startup=Startup(0, ns, warmup_seconds=15, unmet=list(unmet)))
+        return s._why_not_started(a)[0]  # type: ignore[arg-type]
+
+    assert code(1.0, "first_frame") == "ZL-RCV-019"
+    assert code(1.0, "clean", "first_frame") == "ZL-RUN-009"  # it keeps losing packets
+    assert code(None, "first_packet", "pat_pmt", "clean", "first_frame") == "ZL-RUN-009"
+    assert code(9.0, "first_frame") == "ZL-RUN-009"  # the channel came late (NET-003: 5 s)
+    assert code(1.0, "first_frame", player=shown) == "ZL-RUN-009"  # a picture, not steady yet
+    assert code(1.0, "clean", player=None) == "ZL-RUN-009"  # playback off (S-49)
+
+
 def test_the_relay_to_the_player_never_holds_up_the_analyzer(tmp_path: Path, bus: Any) -> None:
     """GAP-214 (user decision 2026-12-04): a primed PC receiver hands each datagram to its
     player on 127.0.0.1. A player that does not read, or is not there, must never make the
@@ -327,7 +399,7 @@ def test_the_relay_to_the_player_never_holds_up_the_analyzer(tmp_path: Path, bus
             if self.n > 500:
                 self.stop.set()
                 return None
-            return type("P", (), {"data": data, "arrival_ns": self.n})()
+            return Packet(data, self.n, None)
 
     before = s.relay_dropped
     s._relay_sock = Full()  # type: ignore[assignment]
@@ -366,3 +438,65 @@ def test_the_evidence_clip_holds_the_warm_up_and_the_first_measured_second(
     ev = s._evidence
     assert ev is not None
     assert len(ev._ring) > measured  # everything the 8 s sent, warm-up included
+
+
+def test_a_silent_stream_is_asked_for_again_only_when_the_card_is_another(
+    tmp_path: Path, bus: tuple[EventBus, list[Event]]
+) -> None:
+    """GAP-315: the messages of 3 s, 6 s, ... with no packet: nothing for the same card, once
+    for one that is away, once when it was joined on another card, and when it comes again."""
+    b, got = bus
+    s = session(tmp_path, b, next(_ports))
+    says: list[bool | str] = [False, "x: no network card has this address",
+                              "x: no network card has this address", True]  # fmt: skip
+
+    class Card:
+        group = GROUP
+
+        def rejoin(self) -> bool | str:
+            return says.pop(0)
+
+    for _ in range(12):
+        s._rejoin_when_silent(Card(), 0)  # type: ignore[arg-type]
+    s._rejoin_when_silent(Card(), 5)  # type: ignore[arg-type]
+    assert says == []
+    texts = [(e.code, e.level, e.text) for e in got]
+    assert [t[:2] for t in texts] == [("ZL-NET-015", "warn"), ("ZL-INFO", "info"),
+                                      ("ZL-INFO", "info")]  # fmt: skip
+    assert "no stream for 6 s" in texts[0][2] and "no network card has this address" in texts[0][2]
+    assert "joined 239.255.78.1 again" in texts[1][2] and "comes again" in texts[2][2]
+
+
+@pytest.mark.parametrize("wireless", [False, True])
+def test_a_test_card_without_an_address_is_told_as_the_tests_own(
+    tmp_path: Path, bus: tuple[EventBus, list[Event]], wireless: bool
+) -> None:
+    """GAP-317: the message named no card, so the Controller took it for one the test does
+    not use and only noted it: never in Problems. It ends when the card has its address
+    again, stream or not: the silence after that is not the receiver's."""
+    b, got = bus
+    s = session(tmp_path, b, next(_ports), interface_ip="192.0.2.13")
+    if wireless:
+        s._last_wifi = {"channel": 153}
+    away = "192.0.2.13: no network card has this address"
+    says: list[bool | str] = [away, False, False, away, True]
+
+    class Card:
+        group = GROUP
+
+        def rejoin(self) -> bool | str:
+            return says.pop(0)
+
+    for _ in range(15):
+        s._rejoin_when_silent(Card(), 0)  # type: ignore[arg-type]
+    plan: Any = SimpleNamespace(nics={"pc": "192.0.2.13"}, sender="tx", receivers=(("pc", 1),),
+                                tablets={})  # fmt: skip
+    assert [e.code for e in got] == ["ZL-NET-015", "ZL-INFO"] * 2
+    for e in got[::2]:
+        assert e.data and on_test_nic(plan, "pc", e.data) and about_wifi(e.data) is wireless
+        assert "no IP address" in e.data["why"] and "gets an address" in e.data["fix"]
+        window = None if wireless else ("receiver_link", True)  # 05 5.3: a cable's is grey
+        assert trouble_of(plan, "pc", e.code, e.data) == window
+    for e in got[1::2]:
+        assert e.data and e.data["clears"] == ["ZL-NET-015"]
+    assert "has its address again" in got[1].text and "joined" in got[3].text

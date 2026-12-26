@@ -67,7 +67,8 @@ def previous_run(reports_dir: Path, run_id: str, summary: dict[str, Any],
 
 
 def _wifi(cells: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
-    """Each wireless receiver's Wi-Fi at the start and its lowest RSSI (5-minute summaries)."""
+    """Each wireless receiver's Wi-Fi at the start, how often it moved during the test (its
+    channel, width, band or access point) and its lowest RSSI (5-minute summaries)."""
     out = {}
     for dev, rows in cells.items():
         wifis = [c["wifi"] for c in rows if c.get("wifi")]
@@ -76,9 +77,11 @@ def _wifi(cells: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
         # each value from the first cell that has it: the width comes with the 10 s full
         # reading, so the first cell often has none (R20261128-080420: "ch153/80 -> ch153")
         start = {k: next((w[k] for w in wifis if w.get(k) is not None), None)
-                 for k in ("band", "channel", "width_mhz")}  # fmt: skip
+                 for k in ("band", "channel", "width_mhz", "bssid")}  # fmt: skip
         lows = [float(v) for w in wifis if (v := w.get("rssi_dbm_min")) is not None]
-        out[dev] = {**start, "rssi_low": min(lows) if lows else None}
+        told = [int(w[k]) for w in wifis for k in ("channel_changes", "bssid_changes") if k in w]
+        out[dev] = {**start, "moves": sum(told) if told else None,
+                    "rssi_low": min(lows) if lows else None}  # fmt: skip
     return out
 
 
@@ -143,6 +146,9 @@ def compare(before: tuple[dict[str, Any], dict[str, Any], dict[str, list[dict[st
         if not (a.get("width_mhz") and b.get("width_mhz")):  # one does not say: not a change
             a, b = {**a, "width_mhz": None}, {**b, "width_mhz": None}
         item("wifi", f"{dev} Wi-Fi", _wifi_text(a), _wifi_text(b), narrower)
+        item("wifi", f"{dev} access point", a.get("bssid"), b.get("bssid"))
+        m0, m1 = a.get("moves"), b.get("moves")
+        item("wifi", f"{dev} Wi-Fi moves", m0, m1, (m1 or 0) > (m0 or 0))
         ra, rb = a.get("rssi_low"), b.get("rssi_low")
         if ra is not None and rb is not None and abs(rb - ra) >= RSSI_STEP_DB:
             item("wifi", f"{dev} lowest RSSI", f"{ra:g} dBm", f"{rb:g} dBm", rb < ra)

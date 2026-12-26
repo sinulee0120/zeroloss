@@ -429,6 +429,57 @@ def test_reset_all_puts_back_the_cards_and_the_wifi_network(tmp_path: Path) -> N
     assert m.node.wifi.now == "home-5g" and not m.wifi_kept.exists()
 
 
+def test_a_network_is_never_left_without_a_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-298: a full disk emptied the record of the other card and said nothing."""
+    from types import SimpleNamespace
+
+    from modules.throughput import module as tm
+
+    m = object.__new__(tm.ThroughputModule)
+    m.wifi_kept = tmp_path / "throughput-wifi.json"
+    m.wifi_caps = None
+    m.node = SimpleNamespace(
+        wifi=SimpleNamespace(supported=True, connection_of=lambda nic: "home-5g")
+    )
+    wifi = m._wifi_control("100.64.0.1")
+    assert wifi.connection_of("wlx1") == "home-5g"
+    real = Path.write_text
+
+    def full(self: Path, text: str, *a: Any, **k: Any) -> int:
+        real(self, "", *a, **k)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full)
+    with pytest.raises(OSError, match="No space"):  # the list ends here, the card not moved
+        wifi.connection_of("wlx2")
+    assert m._wifi_kept_now() == {"wlx1": "home-5g"}
+
+
+def test_another_card_on_the_band_is_told_in_its_own_words() -> None:
+    """GAP-309: it shares NET-016's code, and the Problems row said that the router had moved
+    its Wi-Fi channel, and to fix the router's channel."""
+    from types import SimpleNamespace
+
+    from controller.problems import ProblemBoard
+    from core.blocks.link_monitor import Link, Wifi
+    from core.events.bus import Event
+    from modules.throughput import module as tm
+
+    said: list[Event] = []
+    m = object.__new__(tm.ThroughputModule)
+    home = Link("wlp4", "192.168.0.13", True, None, None, 0, True, Wifi(band="2.4GHz", channel=6))
+    test = Link("wlx1", "10.0.0.7", True, None, None, 0, True, Wifi(band="2.4GHz", channel=7))
+    m.node = SimpleNamespace(links=[test, home], bus=SimpleNamespace(publish=said.append))
+    assert "wlp4 (ch 6)" in m._near_24("wlx1")
+    board = ProblemBoard()
+    board(said[0])
+    (row,) = board.snapshot()["problems"]
+    assert row["what"] == said[0].text
+    assert "router" not in row["why"] + row["fix"] and "5 GHz" in row["fix"]
+
+
 class FakeWifiSettings(FakeWifi):
     """A card with width and mode settings (throughput.md 1.2): 20 MHz and 11n on 2.4 GHz;
     the 11n case joins with 11ax anyway (the router or driver ignored it)."""

@@ -18,12 +18,16 @@ from controller.pdf import MARGIN, Pdf, width
 from controller.report_page import MAIL_SECTION, page_data, section
 from controller.report_page import STYLE as PAGE_STYLE
 from controller.trust import line as trust_line
+from controller.wifi_report import pdf_lines as wifi_lines
+from controller.wifi_report import rate_text, rssi_html, wifi_of_run
+from controller.wifi_report import section as wifi_section
 from controller.words import TEST_LABELS, hms, reason_text  # no Qt: the node's reports
 from core.ui_schema.design import COLORS as DESIGN
 from core.ui_schema.design import ICONS  # one place for the shapes (11-ui 1.7)
 
 # the cell colors come from the design values only (2026-10-24: the report, the result
 # web and the live page each had their own copy and kept the old purple)
+NOTES_HEAD = "Also seen (a fact, not a cause)"  # 11-ui, 20 GAP-324
 COLORS = {k: DESIGN[k] for k in ("green", "yellow", "red", "purple", "grey")}
 VERDICT_COLORS = {"PASS": DESIGN["green"], "FAIL": DESIGN["red"], "INCOMPLETE": DESIGN["yellow"]}
 ICON_NAMES = {"green": "no problem", "yellow": "warning", "red": "router problem",
@@ -32,9 +36,11 @@ ICON_NAMES = {"green": "no problem", "yellow": "warning", "red": "router problem
 
 def write_report(run_dir: Path, result: dict[str, Any], plan: dict[str, Any]) -> None:
     _atomic(run_dir / "summary.json", json.dumps(result, indent=2, ensure_ascii=False))
-    _atomic(run_dir / "report.html", render_html(result, plan, page_data(run_dir, result)))
+    wifi = wifi_of_run(run_dir)  # 11-ui 3 (GAP-306)
+    page = render_html(result, plan, page_data(run_dir, result), wifi)
+    _atomic(run_dir / "report.html", page)
     tmp = run_dir / "report.pdf.tmp"  # 03 F16: the whole report as PDF (20 GAP-86)
-    tmp.write_bytes(render_pdf(result))
+    tmp.write_bytes(render_pdf(result, wifi))
     tmp.replace(run_dir / "report.pdf")
 
 
@@ -54,11 +60,24 @@ def cell_whys(r: dict[str, Any]) -> list[str]:
             t0 = float(c.get("start_elapsed_s") or 0)
             span = f"{_hm(t0)} to {_hm(t0 + float(c.get('duration_s') or 0))}"
             why = "; ".join(str(x) for x in c.get("reasons") or []) or "no reason recorded"
+            if color in ("red", "yellow"):  # 11-ui 3: a wireless box's signal comes first
+                why = "; ".join([*_before_the_reasons(c), why])
             out.append((t0, f"{d.get('device')} CH{d.get('ch')} {span} {color}: {why}"))
     lines = [text for _, text in sorted(out, key=lambda x: x[0])]
     if len(lines) > CELL_WHY_MAX:
         lines = [*lines[:CELL_WHY_MAX], f"… and {len(lines) - CELL_WHY_MAX} more (see the grid)"]
     return lines
+
+
+def _before_the_reasons(cell: dict[str, Any]) -> list[str]:
+    """The box's values the module marks ``why`` (02 2-1): "RSSI min -74 dBm" (GAP-306)."""
+    out = []
+    for v in cell.get("values") or []:
+        x = v.get("value")
+        if v.get("why") and x is not None:
+            said = f"{x:g}" if isinstance(x, int | float) else str(x)
+            out.append(f"{v.get('label')} {said} {v.get('unit') or ''}".strip())
+    return out
 
 
 def _hm(s: float) -> str:
@@ -90,6 +109,16 @@ PATHS = {  # reports made before ``path_note`` (02 10 ``dut.multicast_path``)
 }
 
 
+def playback_item(d: dict[str, Any]) -> str:
+    """One receiver's playback over the whole test (09 RCV-020, TAB-016: the time without a
+    picture, and never OK then; GAP-305), in the module's words."""
+    if d.get("playback") == "off":  # S-49
+        return "NOT RUN (playback off)"
+    if "playback_note" not in d:
+        return ""  # an earlier build's result
+    return str(d["playback_note"] or "OK")
+
+
 def _span(seconds: object) -> str:
     """2026-11-27: "measured 10804.1 s of 10800 s" -- the screens say 3h 00m."""
     return hms(float(seconds)) if isinstance(seconds, int | float) else "—"
@@ -101,7 +130,7 @@ def test_label(r: dict[str, Any]) -> str:
     return TEST_LABELS.get(raw, f"{raw} test" if raw else "")
 
 
-def render_pdf(r: dict[str, Any]) -> bytes:
+def render_pdf(r: dict[str, Any], wifi: list[dict[str, Any]] | None = None) -> bytes:
     """``report.pdf``: verdict, summary, 5-minute cells per device, causes, problems and
     what was not tested, with the standard library only (``controller.pdf``)."""
     doc = Pdf()
@@ -136,6 +165,11 @@ def render_pdf(r: dict[str, Any]) -> bytes:
         doc.para("How it was measured", 12, bold=True)
         for m in r["method"]:
             doc.para(f"- {m}", 9)
+    if wifi:
+        doc.gap(6)
+        doc.para("Wi-Fi of the wireless receivers", 12, bold=True)
+        for text in wifi_lines(wifi):
+            doc.para(text, 9)
     doc.gap(6)
     doc.para("5-minute cells", 12, bold=True)
     x0 = MARGIN
@@ -148,8 +182,11 @@ def render_pdf(r: dict[str, Any]) -> bytes:
     doc.gap(14)
     for d in r.get("devices") or []:
         jitter = d.get("jitter_max_ms")
-        doc.para(f"{d.get('device')} - CH{d.get('ch')} - lost {d.get('loss_total')} - max jitter "
-                 f"{'-' if jitter is None else f'{jitter:.2f} ms'}", 9, bold=True)  # fmt: skip
+        line = (f"{d.get('device')} - CH{d.get('ch')} - lost {d.get('loss_total')} - max jitter "
+                f"{'-' if jitter is None else f'{jitter:.2f} ms'}")  # fmt: skip
+        if "playback_note" in d:
+            line += f" - playback: {playback_item(d)}"
+        doc.para(line, 9, bold=True)
         per_row = int(doc.usable // 10)
         cells = d.get("cells") or []
         for i in range(0, len(cells), per_row):
@@ -168,6 +205,11 @@ def render_pdf(r: dict[str, Any]) -> bytes:
     if not r.get("analysis"):
         doc.para("none", 9)
     doc.gap(6)
+    if r.get("analysis_notes"):
+        doc.para(NOTES_HEAD, 12, bold=True)
+        for a in r["analysis_notes"]:
+            doc.para(f"{a.get('rule')}: {a.get('text')}", 9)
+        doc.gap(6)
     doc.para("Problems during the test", 12, bold=True)
     for pr in r.get("problems") or []:
         doc.para(f"{pr.get('code')} {pr.get('device')}: {pr.get('what')} (x{pr.get('count')})", 9)
@@ -179,10 +221,14 @@ def render_pdf(r: dict[str, Any]) -> bytes:
     return doc.save()
 
 
-def render_html(r: dict[str, Any], plan: dict[str, Any], page: dict[str, Any] | None = None) -> str:
+def render_html(r: dict[str, Any], plan: dict[str, Any], page: dict[str, Any] | None = None,
+                wifi: list[dict[str, Any]] | None = None) -> str:  # fmt: skip
     e = html.escape
     verdict = str(r["verdict"])
     rows = []
+    played = any("playback_note" in d for d in r["devices"])  # a module with players
+    air = {str(w["device"]): w for w in wifi or []}  # 11-ui 3: these two come before the loss
+    air_heads = "<th>Lowest RSSI</th><th>Lowest Wi-Fi rate</th>" if air else ""
     for d in r["devices"]:
         cells = (
             "".join(
@@ -201,10 +247,14 @@ def render_html(r: dict[str, Any], plan: dict[str, Any], page: dict[str, Any] | 
             else f"{'✔ verified' if base.get('verified') else '✖ not verified'} "
             f"{str(base.get('date_utc') or '')[:10]} ({base.get('player')})"
         )
+        on = air.get(str(d["device"]))  # nothing in a wired receiver's row
+        signal = (f"<td>{rssi_html(on['rssi_min'])}</td><td>{rate_text(on['mbps_min'])}</td>"
+                  if on else "<td></td><td></td>" if air else "")  # fmt: skip
         rows.append(
             f"<tr><td>{e(d['device'])}</td><td>CH{d['ch']}</td><td class='cells'>{cells}</td>"
-            f"<td>{e(counts)}</td><td>{d.get('loss_total', '')}</td>"
-            f"<td>{'' if jitter is None else f'{jitter:.2f} ms'}</td><td>{e(baseline)}</td></tr>"
+            f"<td>{e(counts)}</td>{signal}<td>{d.get('loss_total', '')}</td>"
+            f"<td>{'' if jitter is None else f'{jitter:.2f} ms'}</td>"
+            f"{f'<td>{e(playback_item(d))}</td>' if played else ''}<td>{e(baseline)}</td></tr>"
         )
     details = "".join(f"<li>{e(x)}</li>" for x in r.get("verdict_details", []))
     whys = "".join(f"<li>{e(x)}</li>" for x in cell_whys(r))
@@ -253,11 +303,14 @@ reason: {e(reason_text(r.get("verdict_reason")))}{
         if r.get("method")
         else ""
     }
-{section(page or page_data(None, r))}
+{wifi_section(wifi or [])}{section(page or page_data(None, r))}
 <h2>Whole test</h2>
-<div class='wide'><table><tr><th>Device</th><th>TV channel</th><th>5-minute cells</th><th>Count</th>
-<th>Lost packets</th><th>Max jitter</th><th>Baseline</th></tr>{"".join(rows)}</table></div>
-<h2>Possible causes</h2>{_analysis(r)}
+<div class='wide'><table><tr><th>Device</th><th>TV channel</th><th>5-minute cells</th>
+<th>Count</th>{air_heads}<th>Lost packets</th><th>Max jitter</th>{
+        "<th>Playback</th>" if played else ""
+    }<th>Baseline</th>
+</tr>{"".join(rows)}</table></div>
+<h2>Possible causes</h2>{_analysis(r)}{_notes(r)}
 <h2>Problems during the test</h2>{_problems(r)}
 <h2>Not tested</h2><ul>{not_run or "<li>none</li>"}</ul>
 <details><summary><small>Plan (as the test was started)</small></summary>
@@ -302,6 +355,15 @@ def _changes(r: dict[str, Any]) -> str:
         f"<details><summary>{html.escape(text)}</summary><div class='wide'><table>"
         f"<tr><th>What</th><th>Before</th><th>Now</th></tr>{rows}</table></div></details>"
     )
+
+
+def _notes(r: dict[str, Any]) -> str:
+    """iptv 2.4 (GAP-324): facts of the records that are no cause, apart from the causes; no
+    heading when there is none."""
+    e = html.escape
+    rows = "".join(f"<li>{e(str(a.get('rule')))}: {e(str(a.get('text')))}</li>"
+                   for a in r.get("analysis_notes") or [])  # fmt: skip
+    return f"<h2>{NOTES_HEAD}</h2><ul>{rows}</ul>" if rows else ""
 
 
 def _analysis(r: dict[str, Any]) -> str:

@@ -1,7 +1,8 @@
 """1-second records -> 5-minute summaries (docs/02-data.md 6).
 
 The module gives the rules ``output name -> (1-second key, Agg)``; this block only groups
-seconds, so one key can feed several outputs (jitter avg and max).
+seconds, so one key can feed several outputs (jitter avg and max). In place of a key a rule
+may have a function of the second (how many seconds a state lasted).
 
 - Cells are aligned on elapsed time: ``index = e // cell_s`` (e counts from measurement start).
 - When ``segment_key`` changes (channel change), the cell is split: each join segment is
@@ -12,7 +13,7 @@ seconds, so one key can feed several outputs (jitter avg and max).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from typing import Any
 
@@ -23,6 +24,9 @@ class Agg(StrEnum):
     MIN = "min"
     AVG = "avg"
     LAST = "last"
+
+
+Rule = tuple[str | Callable[[Mapping[str, Any]], Any], Agg]
 
 
 def _combine(agg: Agg, values: list[Any]) -> Any:
@@ -42,7 +46,7 @@ def _combine(agg: Agg, values: list[Any]) -> Any:
 class Summarizer:
     def __init__(
         self,
-        rules: Mapping[str, tuple[str, Agg]],
+        rules: Mapping[str, Rule],
         cell_s: int = 300,
         segment_key: str | None = None,
     ) -> None:
@@ -80,7 +84,8 @@ class Summarizer:
             self._values = {name: [] for name in self._rules}
         self._seconds += 1
         for name, values in self._values.items():
-            v = record.get(self._rules[name][0])
+            key = self._rules[name][0]
+            v = key(record) if callable(key) else record.get(key)
             if v is not None:
                 values.append(v)
         return closed

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -34,6 +35,15 @@ def alive(pid: int) -> bool:
             return f.read().split(")")[-1].split()[0] != "Z"
     except OSError:
         return False
+
+
+def recorded(data: Path, name: str) -> list[int]:
+    """The PIDs in a node's own records (``procs/<name>*.json``)."""
+    out = []
+    for p in (data / "procs").glob(f"{name}*.json"):
+        with contextlib.suppress(OSError, ValueError):  # just being written
+            out.append(int(json.loads(p.read_text(encoding="utf-8"))["pid"]))
+    return out
 
 
 @pytest.mark.skipif(not LINUX, reason="Linux process groups; Windows Job Object is V18")
@@ -89,7 +99,6 @@ CHILD = textwrap.dedent(
 def test_killed_node_leaves_no_tsp_or_vlc(tmp_path: Path) -> None:
     from core.protocol.client import NodeClient
     from modules.iptv.sender.commands import QUALITIES, prepare_command
-    from tests.iptv.test_player import player_pids
 
     hd = tmp_path / "hd.ts"
     subprocess.run(
@@ -112,20 +121,16 @@ def test_killed_node_leaves_no_tsp_or_vlc(tmp_path: Path) -> None:
                   device="pc", interface_ip="127.0.0.1",
                   playback={"player": "VLC", "buffer_ms": 1000,
                             "window": "Full screen"})  # fmt: skip
-        before = player_pids()
-        tsp = subprocess.run(
-            ["pgrep", "-f", str(hd)], capture_output=True, text=True
-        ).stdout.split()
+        # what this node wrote down for itself: other nodes and players run here too
         end = time.monotonic() + 10
-        while time.monotonic() < end and not player_pids():
+        while time.monotonic() < end and not recorded(data, "player_"):
             time.sleep(0.2)
-        players = player_pids() - before or player_pids()
-        assert tsp and players, "sender and player should be running"
+        pids = [*recorded(data, "tsp_"), *recorded(data, "player_")]
+        assert len(pids) >= 2 and all(alive(p) for p in pids), "both should be running"
         c.close()
         os.kill(child.pid, signal.SIGKILL)  # no chance to clean up
         child.wait(10)
         end = time.monotonic() + 5
-        pids = [int(p) for p in tsp] + list(players)
         while time.monotonic() < end and any(alive(p) for p in pids):
             time.sleep(0.1)
         assert not [p for p in pids if alive(p)], "children outlived the killed node"

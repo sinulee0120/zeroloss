@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from core.blocks.link_monitor import about_wifi
 from core.events.bus import Event, utc_now
 
 _FILE = Path(__file__).with_name("catalog.json")
@@ -54,6 +55,7 @@ class Problem:
     cleared_utc: str | None
     stale: bool
     run_id: str
+    wifi: bool  # a link event of a Wi-Fi card or tablet, not of a cable (F25, GAP-314)
     started: float  # monotonic time it last became active (not sent)
     cleared_at: float | None  # monotonic (not sent)
     last_at: float = 0.0  # monotonic time of the last event (order; not sent)
@@ -148,7 +150,7 @@ class ProblemBoard:
         if r is None:
             r = self._rows[key] = Problem(
                 key, e.code, e.level, e.device, "", "", "", True, 0,
-                e.ts_utc, e.ts_utc, None, False, str(data.get("run_id", "")), now, None,
+                e.ts_utc, e.ts_utc, None, False, str(data.get("run_id", "")), False, now, None,
             )  # fmt: skip
             self._new.append(now)
         elif not r.active:
@@ -161,6 +163,8 @@ class ProblemBoard:
         r.last_utc, r.last_at = e.ts_utc, now
         if e.level == "error":
             r.level = "error"  # a warning that turned into an error stays an error
+        if (wifi := about_wifi(data)) is not None:  # one that does not say keeps the last
+            r.wifi = wifi
         r.what = e.text or text["what"]
         r.why = str(data.get("why") or text["why"])
         r.fix = str(data.get("fix") or text["fix"])
@@ -179,10 +183,10 @@ class ProblemBoard:
         row = rows.setdefault(
             r.key,
             {"code": r.code, "level": r.level, "device": r.device, "what": r.what, "count": 0,
-             "first_utc": e.ts_utc, "last_utc": e.ts_utc},
+             "wifi": r.wifi, "first_utc": e.ts_utc, "last_utc": e.ts_utc},
         )  # fmt: skip
         row["count"] += 1
-        row["last_utc"], row["what"] = e.ts_utc, r.what
+        row["last_utc"], row["what"], row["wifi"] = e.ts_utc, r.what, r.wifi
         if r.level == "error":
             row["level"] = "error"
         if new_alarm:

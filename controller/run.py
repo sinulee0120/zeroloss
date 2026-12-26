@@ -16,6 +16,7 @@ import contextlib
 import dataclasses
 import ipaddress
 import json
+import os
 import statistics
 import threading
 import time
@@ -56,9 +57,11 @@ from controller.precheck import Step as PrecheckStep
 from controller.report import write_report
 from controller.router_logger import RouterLogger
 from controller.trust import measurement_trust
-from controller.wan_route import WAN_B, ensure_wan_route, manual_fix
+from controller.wan_route import WAN_B, add_route, ensure_wan_route, way_there
+from controller.wifi_report import MOVES as WIFI_MOVES
+from controller.wifi_report import wifi_side
 from controller.wifi_store import WifiConfig
-from core.blocks.link_monitor import nic_of, read_links
+from core.blocks.link_monitor import SPOT, about_wifi, known, moved, nic_of, read_links
 from core.blocks.route_guard import default_route_nic
 from core.blocks.unicode_path import display_name
 from core.blocks.wan_nets import net_of
@@ -70,6 +73,7 @@ from core.records.jsonl import read_jsonl
 from core.settings import CORE_DEFAULTS
 
 BASELINE = "Baseline (no router)"  # S-54 (05 4.6.3)
+RAN_TO_ITS_END = ("planned_time_reached", "all_cases_done")  # ``_stop_reason`` of a whole test
 SUSPECT_S = float(CORE_DEFAULTS["S-42"]["suspect_s"])
 LOST_S = float(CORE_DEFAULTS["S-42"]["lost_s"])
 
@@ -118,8 +122,27 @@ class DeviceWatch:
     row: dict[str, Any] | None = None  # module's live_row (02 2-1)
     # receivers this PC relays (tablets on its USB, 01-overview D3): name -> their row
     relayed: dict[str, dict[str, Any]] = field(default_factory=dict)
+    relayed_moves: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # their Wi-Fi's
     memo: dict[str, Any] = field(default_factory=dict)  # module-owned, per device
     last_error: str = ""  # the node's last error event (RUN-009 detail)
+
+
+@dataclass
+class _Unreported:
+    """A test whose report could not be made (09 CTL-007), for its [Retry report]."""
+
+    ended: str = ""  # why it had ended ("": this service did not see its end)
+    result: dict[str, Any] | None = None  # its verdict, when it was judged
+    # what the disk refused and the second analysis reads: a file's last lines, timeline.json
+    lines: dict[str, list[str]] = field(default_factory=dict)
+    timeline: dict[str, float] | None = None
+
+    def save(self, run_dir: Path) -> None:
+        for name in list(self.lines):
+            _append_lines(run_dir / name, self.lines[name])
+            del self.lines[name]  # there now: a second retry never writes them twice
+        if self.timeline is not None:
+            _atomic_json(run_dir / "timeline.json", self.timeline)
 
 
 class RunController:
@@ -162,9 +185,10 @@ class RunController:
         self.nic_of: Callable[[str], str | None] = nic_of
         self.local_ips: Callable[[], dict[str, str]] = _local_ips
         self._route_told = False
-        self._wan_route_failed = False  # NET-023 raised and not cleared yet
+        self._no_way_to = ""  # the range on the router WAN side that NET-023 is up for
         self._primed_retried = False
-        self._no_player: dict[str, str] = {}  # GAP-268: PC -> its RCV-019 while starting
+        # GAP-268 / GAP-304: a receiver whose player did not start -> its code and words
+        self._no_player: dict[str, tuple[str, str]] = {}
         self._clock_told: set[str] = set()  # DSC-009 time sync button, once a PC
         self._problems_report = problems_report  # F21 report table (02 10)
         self._on_finished = on_finished or (lambda: None)  # test over: problems resolved (F21)
@@ -176,6 +200,7 @@ class RunController:
         self._failed_checks: set[tuple[str, str]] = set()  # (device, code), F17 step 4
         self.wan_route: Callable[[], str] = ensure_wan_route  # 13 1, tests replace it
         self.wan_route_to: Callable[[str], str] = ensure_wan_route  # another range (wan_nets)
+        self.add_route: Callable[[str], str] = add_route  # [Add the route] (NET-023) pressed
         # 05 5.3 trouble windows: device -> kind -> [[from, to or None, code]] (monotonic)
         self._windows: dict[str, dict[str, list[list[Any]]]] = {}
         self._seconds: dict[tuple[str, int], dict[int, tuple[float, dict[str, Any]]]] = {}
@@ -211,7 +236,11 @@ class RunController:
         self.preparing: dict[str, Any] | None = None  # 02 2-1 ``preparing``
         self.checklist: Checklist | None = None  # last Start / precheck (02 2-1)
         self._wireless: dict[str, dict[str, Any]] = {}  # this run's Wi-Fi PCs (02 10)
-        self._nat = False  # 07 4, found at F17 step 3
+        self._nat: bool | None = None  # 07 4, found at F17 step 3 (None: not looked)
+        self._versions_seen: dict[str, Any] = {"app": None, "tools": None}  # 02 10 (F24)
+        self._links_seen: dict[str, dict[str, int]] | None = None  # 02 10 links_at_start
+        self._dut_done: threading.Event | None = None  # the router's own description (F14)
+        self._dut_info: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # 02 2-1: what stopped the test (S6)
         self.reset_result: dict[str, Any] | None = None  # 02 2-8: the last Reset All
         self._wan_ip: str | None = None
@@ -242,6 +271,9 @@ class RunController:
         self._closing = threading.Event()
         self._loop: threading.Thread | None = None
         self._stop_reason = ""
+        self._opened = False  # this start opened its own PCs: a rollback stops only those
+        self._unwritten: list[str] = []  # summaries.jsonl lines a full disk refused
+        self._unreported: dict[str, _Unreported] = {}  # run -> what its retry needs (GAP-292)
         self.on_change: Callable[[RunState, RunState], None] | None = None
 
     # ---------------------------------------------------------------- commands
@@ -252,12 +284,13 @@ class RunController:
         with self._lock:
             self._move(RunState.PREPARING)
             self._cancel.clear()
+            self.reset_result = None  # G-13: a later fault screen showed its rows (GAP-302)
             with self._run_log_lock:  # the run clock starts with Start (iptv 2.4)
                 self._run_events, self._events_written, self._offsets = [], 0, {}
                 self._run_t0 = time.monotonic()
             self._run_dir = None  # a rollback must not touch the last run's files
+            self._opened = False  # nor its PCs, by the rules of this module (GAP-292)
             self._primed_retried = False  # S-18 Auto's one restart primed (2026-12-04)
-            self._no_player = {}
             cl = self.checklist = Checklist("start", len(STEPS))
             try:
                 self._checks(cl, plan, run_id or new_run_id())
@@ -270,7 +303,11 @@ class RunController:
                     _atomic_json(self._run_dir / "plan.json", self._raw_plan)
                     self._summaries = {}
                     self._cells = {}
+                    self._unwritten = []
                     self._windows, self._seconds, self._pending = {}, {}, []  # G-13
+                    # GAP-288: nothing of this test runs before here, so what the checks'
+                    # heartbeats read (full disk, no player) was the last test's
+                    self._stop_asked, self._no_player = "", {}
                     self._logger_wait = []
                     of = getattr(self._rules, "logger_settings", None)
                     self.router_logger.configure(
@@ -301,6 +338,10 @@ class RunController:
                     except _RetryPrimed as again:
                         self._start_primed(again)
                     s.detail = "measuring"
+                self._measure_start = time.monotonic()
+                self._started_utc = utc_now()
+                self._plan_auto_changes()
+                self._note_broadcast()
             except ZlError as e:
                 self._rollback(e)
                 raise
@@ -311,10 +352,6 @@ class RunController:
                               "Press Start again; if it comes back, send the logs.")  # fmt: skip
                 self._rollback(err)
                 raise err from e
-            self._measure_start = time.monotonic()
-            self._started_utc = utc_now()
-            self._plan_auto_changes()
-            self._note_broadcast()
             self._move(RunState.RUNNING)
             self._halt.clear()
             self._loop = threading.Thread(target=self._run_loop, name="run-loop", daemon=True)
@@ -365,7 +402,7 @@ class RunController:
                     self._event("ZL-INFO", "info", why, run_id=self.run_id or "")
                 self._move(RunState.STOPPING)
                 self._stop_reason = reason
-                return self._finish(safe=False)
+                return self._end(safe=False)
         finally:
             self._stop_wanted.clear()
 
@@ -409,7 +446,7 @@ class RunController:
         out: dict[str, dict[str, Any]] = {}
         for host, w in self._watch.items():
             for name, row in w.relayed.items():
-                out[name] = self._relayed_row(host, w, row)
+                out[name] = self._relayed_row(host, w, name, row)
         for name, ch in getattr(self._plan, "receivers", ()) if self._plan is not None else ():
             host = self._node(name)
             if host == name or name in out or host not in self._watch:
@@ -418,14 +455,16 @@ class RunController:
             waiting = {"color": "grey", "why": "", "link_label": "Wi-Fi",
                        "items": [*first, {"label": "Waiting to start", "value": None,
                                           "unit": "", "key": False}]}  # fmt: skip
-            out[name] = self._relayed_row(host, self._watch[host], waiting)
+            out[name] = self._relayed_row(host, self._watch[host], name, waiting)
         return out
 
     @staticmethod
-    def _relayed_row(host: str, w: DeviceWatch, row: dict[str, Any]) -> dict[str, Any]:
+    def _relayed_row(host: str, w: DeviceWatch, name: str,
+                     row: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
         return {"suspect": w.suspect, "age_s": round(time.monotonic() - w.last_ok, 1),
                 "module_data": {}, "links": [], "test_ip": None, "link_checks": [],
-                "wifi_changes": [], "row": row, "via": host}  # fmt: skip
+                "wifi_changes": list(w.relayed_moves.get(name, [])), "row": row,
+                "via": host}  # fmt: skip
 
     def _node(self, device: str) -> str:
         """The PC a receiver is reached through: itself, or the PC a tablet hangs on by
@@ -502,7 +541,8 @@ class RunController:
         if self._on_broadcast or not getattr(self._rules, "always_on", lambda p: False)(self._plan):
             return
         info = self._rules.broadcast_info(self._plan)
-        self._bc = {"plan": self._plan, "rules": self._rules,
+        dev = self._watch[str(self._plan.sender)].device  # also when it goes off the list
+        self._bc = {"plan": self._plan, "rules": self._rules, "at": (dev.host, dev.port),
                     "module": str(self._raw_plan.get("module", "")), "since_utc": utc_now(),
                     **info}  # fmt: skip
         self._event("ZL-INFO", "info", f"Broadcast on: {len(info['channels'])} TV channels")
@@ -521,6 +561,7 @@ class RunController:
         checks) the sender hears from us every second, or it stops the broadcast (F11:
         no traffic without an owner). Ends with the broadcast."""
         client: NodeClient | None = None
+        at: tuple[str, int] | None = None
         last_ok, boot = time.monotonic(), None
         try:
             while not self._closing.wait(1.0):
@@ -530,10 +571,13 @@ class RunController:
                 if running:  # the run loop asks the sender every second
                     last_ok = time.monotonic()
                     continue
-                if client is None:
-                    dev = self.devices.get(str(bc["sender"]))
-                    client = NodeClient(dev.host, dev.port, self.boot_id, dev.name)
-                try:
+                try:  # the sender may be off the list by now (GAP-286): as not answering
+                    dev = self.devices.get(str(bc["sender"]))  # every round (GAP-302)
+                    if client is None or at != (dev.host, dev.port):
+                        if client is not None:
+                            client.close()
+                        client = NodeClient(dev.host, dev.port, self.boot_id, dev.name)
+                        at = (dev.host, dev.port)
                     hb = get_heartbeat(client)
                 except ZlError:
                     if time.monotonic() - last_ok >= self.lost_s:
@@ -565,8 +609,11 @@ class RunController:
             bc = self._bc
             if bc is None:
                 return {"on": False, "stopped": []}
-            dev = self.devices.get(str(bc["sender"]))
-            client = NodeClient(dev.host, dev.port, self.boot_id, dev.name)
+            host, port = bc["at"]
+            with contextlib.suppress(ZlError):  # off the list: where it was (GAP-302)
+                dev = self.devices.get(str(bc["sender"]))
+                host, port = dev.host, dev.port
+            client = NodeClient(host, port, self.boot_id, str(bc["sender"]))
             try:
                 for stage in bc["rules"].broadcast_stop_steps(bc["plan"]):
                     for step in stage:
@@ -585,6 +632,7 @@ class RunController:
         except ZlError as e:  # the sender stops it by itself when we are gone (F11)
             self._event(e.code, "warn", f"Broadcast not stopped at shutdown: {e.what}")
         self._closing.set()
+        self.router_logger.close()
         if self._bc_thread is not None:
             self._bc_thread.join(timeout=5)
 
@@ -614,7 +662,11 @@ class RunController:
                 if self.state is not RunState.IDLE:
                     break  # a new test started meanwhile: never mix (it gets its own report)
                 try:
-                    self._recover(state_file.parent, state)
+                    if not self._make_again(state_file.parent, state):
+                        self._recover(state_file.parent, state)
+                    # its 1-second records and the second analysis, as after any report
+                    self._on_report(str(state.get("run_id")),
+                                    [str(d) for d in state.get("devices") or []])  # fmt: skip
                 except Exception as e:  # one bad run must not stop the others
                     name = state_file.parent.name
                     self._report_failed(name, f"Recovery of {name} failed: {e!r}")
@@ -622,11 +674,22 @@ class RunController:
             done.append(str(state.get("run_id")))
         return done
 
-    def _report_failed(self, run_id: str, text: str) -> None:
+    def _report_failed(self, run_id: str, text: str, owed: _Unreported | None = None) -> None:
         """09 CTL-007: the data is kept and the person gets [Retry report] (catalog fix)."""
+        self._unreported[run_id] = owed or _Unreported()
         retry = {"id": run_id, "label": f"Retry report {run_id}"}
         self._event("ZL-CTL-007", "error", text, run_id=run_id,
                     choose="retry_report", choices=[retry])  # fmt: skip
+
+    def _owed(self, result: dict[str, Any] | None = None) -> _Unreported:
+        """This test as its retry needs it, also after another Start (GAP-292)."""
+        with self._run_log_lock:
+            events = self._run_events[self._events_written :]
+        lines = {
+            "summaries.jsonl": list(self._unwritten),
+            "events.log": [json.dumps(e, ensure_ascii=False) + "\n" for e in events],
+        }
+        return _Unreported(self._stop_reason, result, lines, self._timeline())
 
     def retry_report(self, run_id: str) -> str:
         """09 CTL-007 [Retry report]: make the report of a finished test again from what was
@@ -639,22 +702,45 @@ class RunController:
             run_dir = self.reports_dir / run_id
             if not run_id or run_id != run_dir.name or not (run_dir / "plan.json").is_file():
                 raise ZlError("DSC-012", "Request rejected", detail=f"no test {run_id!r}")
-            state = _read_json(run_dir / "run-state.json")
-            if state.get("status") in ("running", "stopping"):  # its recovery failed
-                self._recover(run_dir, state)
-                return "recovered"
-            if self.result is not None and self.result.get("run_id") == run_id:
-                result = self.result
-            else:
-                result = _read_json(run_dir / "summary.json")
-            if not result:
-                raise ZlError("CTL-007", "Report could not be made",
-                              "Neither the result nor summary.json is left.")  # fmt: skip
-            raw = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
-            write_report(run_dir, result, raw)
-            self._event("ZL-INFO", "info", f"The report of {run_id} was made",
-                        run_id=run_id, clears=["ZL-CTL-007"])  # fmt: skip
-            return "made"
+            state = {**_read_json(run_dir / "run-state.json"), "run_id": run_id}
+            owed = self._unreported.get(run_id)
+            try:
+                if owed is not None:
+                    owed.save(run_dir)
+                made = "made" if self._make_again(run_dir, state) else "recovered"
+                if made == "recovered":  # never judged: from what was kept
+                    if state.get("status") not in ("running", "stopping"):
+                        raise ZlError("CTL-007", "Report could not be made",
+                                      "Neither the result nor summary.json is left.")  # fmt: skip
+                    self._recover(run_dir, state)
+            except OSError as e:
+                raise ZlError("CTL-007", "Report could not be made", str(e), "Free some disk "
+                              "space, then press Retry report again.") from e  # fmt: skip
+            self._unreported.pop(run_id, None)
+            # another test's report may still be owed: that problem stays (GAP-293)
+            over: dict[str, Any] = {} if self._unreported else {"clears": ["ZL-CTL-007"]}
+            self._event("ZL-INFO", "info", f"The report of {run_id} was made", run_id=run_id,
+                        **over)  # fmt: skip
+            # its 1-second records and the second analysis, as after any report (02 2-13)
+            self._on_report(run_id, [str(d) for d in state.get("devices") or []])
+            return made
+
+    def _make_again(self, run_dir: Path, state: dict[str, Any]) -> bool:
+        """The report of a test that was judged (its result in memory, else summary.json)
+        written again as it was; False when there is no such result. GAP-292: a test that
+        ran its full time was made INCOMPLETE "controller_restarted" by the recovery, and a
+        good report was replaced when only run-state.json could not be written."""
+        run_id = str(state.get("run_id"))
+        owed = self._unreported.get(run_id)
+        result = (owed.result if owed else None) or _read_json(run_dir / "summary.json")
+        if result.get("run_id") != run_id or not result.get("verdict"):
+            return False
+        raw = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
+        write_report(run_dir, result, raw)
+        if state.get("status") in ("running", "stopping"):
+            _atomic_json(run_dir / "run-state.json",
+                         {**state, "status": "finished", "last_saved_utc": utc_now()})  # fmt: skip
+        return True
 
     def _recover(self, run_dir: Path, state: dict[str, Any]) -> None:
         run_id = str(state.get("run_id"))
@@ -673,46 +759,69 @@ class RunController:
                 summaries.setdefault(str(s.get("device")), []).append(s)
                 node = str(s.get("node", ""))
                 last_seq[node] = max(last_seq.get(node, 0), int(s.get("seq", 0)))
-        missing = []
+        events = read_jsonl(run_dir / "events.log")  # what the crashed service had written
+        for w in self._watch.values():
+            w.client.close()
+        self._rules, self._plan, self._raw_plan = rules, plan, raw
+        self.run_id, self._run_dir, self._watch = run_id, run_dir, {}
+        missing: list[str] = []
+        pulled: list[tuple[str, dict[str, Any]]] = []
+        said: list[dict[str, Any]] = []  # by the nodes, after the service was gone
         for name in state.get("devices") or []:
             try:
                 dev = self.devices.get(name)
                 client = NodeClient(dev.host, dev.port, self.boot_id, dev.name)
                 client.get("/v1/health")  # new boot ID: the node stops the old test now
                 _wait_idle(client)  # its last partial cell is closed only after that stop
+                said += self._said_since(name, get_heartbeat(client), events)
                 got = client.get("/v1/summaries", after=last_seq.get(name, 0))
                 client.close()
             except ZlError:
                 missing.append(name)
                 self._event("ZL-RPT-005", "warn", f"Data missing from {name}", name)
                 continue
-            items = [s for s in got.get("summaries") or [] if s.get("run_id") == run_id]
-            with path.open("a", encoding="utf-8") as f:
-                for s in items:
-                    f.write(json.dumps({"node": name, **s}, ensure_ascii=False) + "\n")
-            for s in items:
-                summaries.setdefault(str(s.get("device", name)), []).append(s)
+            pulled += [(name, s) for s in got.get("summaries") or [] if s.get("run_id") == run_id]
+        if said:
+            _append_lines(run_dir / "events.log",
+                          [json.dumps(e, ensure_ascii=False) + "\n" for e in said])  # fmt: skip
+            events += said
+        lines = []
+        self._windows_again(events)
+        times = _read_json(run_dir / "timeline.json")
+        for name, s in pulled:
+            device = str(s.get("device", name))
+            s = self._split_again(device, s, events, times)
+            lines.append(json.dumps({"node": name, **s}, ensure_ascii=False) + "\n")
+            summaries.setdefault(device, []).append(s)
+        _append_lines(path, lines)
         measured = max(
             (float(s.get("start_elapsed_s", 0)) + float(s.get("duration_s", 0))
              for pieces in summaries.values() for s in pieces),
             default=0.0,
         )  # fmt: skip
-        self._rules, self._plan, self._raw_plan = rules, plan, raw
-        self.run_id, self._run_dir, self._watch = run_id, run_dir, {}
         self._summaries = summaries  # this run's, for F24 (the next Start sets its own)
+        self._forget_checks()  # GAP-292: this run's plan says what it was, no later check
+        chosen = (raw.get("settings") or {}).get("S-54", CORE_DEFAULTS["S-54"])
+        self._baseline = chosen == BASELINE
+        # it ended while this service ran (its end failed), or the service itself was gone
+        owed = self._unreported.get(run_id)
+        ended = owed.ended if owed else ""
+        self._stop_reason = ended or "controller_restarted"
+        if ended == "planned_time_reached":  # what never came is "no data", not a shorter test
+            measured = float(plan.duration_s)
         result = judge_run(
-            rules, plan, summaries, planned_s=plan.duration_s, measured_s=measured, completed=False
-        )
+            rules, plan, summaries, planned_s=plan.duration_s, measured_s=measured,
+            completed=ended in RAN_TO_ITS_END and not missing,
+        )  # fmt: skip
         result.update(
             run_id=run_id,
             build=self.build,
-            verdict_reason="controller_restarted",
+            verdict_reason=self._stop_reason,
             devices_rtt_ms={},
-            **self._report_fields(result),
+            **self._report_fields(result, whole=not missing),
         )
         result["recovered"] = True
-        events = read_jsonl(run_dir / "events.log")  # what the crashed service had written
-        data = {"summaries": summaries, "events": events, "seconds": None, "offsets": {},
+        data = {"summaries": summaries, "events": events, "seconds": None, "offsets": times,
                 "multicast_path": (result.get("dut") or {}).get("multicast_path"),
                 "earlier": earlier_runs(self.reports_dir, run_id)}  # fmt: skip
         result.update(analysis_fields(rules, plan, data, "report"))
@@ -725,19 +834,73 @@ class RunController:
         tablets = {str(r.get("device")) for r in (raw.get("devices") or {}).get("receivers") or []
                    if r.get("serial")}  # fmt: skip
         problems = {**result, "problems": result.get("problems") or _problems_of(events)}
-        result["measurement_trust"] = measurement_trust(problems, summaries, tablets)
+        result["measurement_trust"] = measurement_trust(problems, summaries, tablets, events)
         write_report(run_dir, result, raw)
         _atomic_json(
             run_dir / "run-state.json",
             {**state, "status": "recovered", "last_saved_utc": utc_now()},
         )
         self.result = result
-        self._event(
-            "ZL-CTL-003",
-            "warn",
-            f"Previous test {run_id} ended unexpectedly — recovery report made",
-            run_id=run_id,
-        )
+        if not ended:  # else the retry says it was made
+            self._event(
+                "ZL-CTL-003",
+                "warn",
+                f"Previous test {run_id} ended unexpectedly — recovery report made",
+                run_id=run_id,
+            )
+
+    def _said_since(self, name: str, hb: dict[str, Any], events: list[dict[str, Any]]
+                    ) -> list[dict[str, Any]]:  # fmt: skip
+        """A node's events since the service was gone, on this test's run clock (GAP-302).
+        Their age is by the node's own clock, so no two clocks are compared. All are shown;
+        one from after this test's end is not this test's."""
+        clock = [e for e in events if isinstance(e.get("run_s"), int | float)]
+        steps = [float(e["run_s"]) for e in clock if (e.get("data") or {}).get("step")]
+        end = max(steps, default=0.0) + float(self._plan.duration_s) + END_TAIL_S
+        out = []
+        for e in hb.get("events") or []:
+            level, data = e.get("level"), {**(e.get("data") or {}), "from_node": True}
+            if level not in ("warn", "error") and not data.get("clears"):
+                continue
+            ago = _seconds_between(e.get("ts_utc"), hb.get("ts_utc"))
+            since = _seconds_between(clock[-1].get("ts_utc"), utc_now()) if clock else 0.0
+            run_s = float(clock[-1]["run_s"]) + since - ago if clock else None
+            mine = run_s is not None and run_s <= end
+            data["run_id"] = str(self.run_id) if mine else ""
+            ev = Event(str(e.get("code", "ZL-INFO")), level, str(e.get("text", "")),
+                       self._hung_on(name, data), data=data)  # fmt: skip
+            self.bus.publish(ev)
+            if mine and run_s is not None:
+                out.append({**ev.to_dict(), "ts_utc": e.get("ts_utc"), "run_s": round(run_s, 3)})
+        return out
+
+    def _windows_again(self, events: list[dict[str, Any]]) -> None:
+        """The trouble windows of a recovered test, from its events (05 5.3, GAP-302)."""
+        self._windows, self._runs = {}, {}
+        for e in events:
+            data, at = e.get("data") or {}, e.get("run_s")
+            if data.get("from_node") and isinstance(at, int | float):
+                self._note_trouble(str(e.get("device")), str(e.get("code")), data, float(at))
+
+    def _split_again(self, device: str, s: dict[str, Any], events: list[dict[str, Any]],
+                     times: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
+        """A piece the service never judged, split by those windows as at any end: without
+        it the sender's own trouble was the router's loss (red, FAIL)."""
+        split = getattr(self._rules, "cell_trouble", None)
+        began = times.get(f"{device}|{s.get('ch')}")  # as measured, else from its start step
+        if began is None:
+            of = getattr(self._rules, "receiver_began", None)
+            began = of(events, device, s.get("ch")) if of is not None else None
+        if split is None or began is None:
+            return s
+        return {**s, "trouble": split(s, {}, self._windows_for(device), began)}
+
+    def _forget_checks(self) -> None:
+        """What a Start's or an idle check's steps found: not this run's (G-13)."""
+        self._nat, self._wan_ip, self._wan_subnet, self._wan_way_used = None, None, None, None
+        self._not_via, self._wireless, self._bc_since = [], {}, None
+        self._versions_seen, self._links_seen = {"app": None, "tools": None}, None
+        self._dut_done, self._dut_info = None, None
 
     def reset(self) -> dict[str, Any]:
         """F11 Reset All (02 2-8): every registered device stops everything and reports
@@ -748,31 +911,46 @@ class RunController:
                 raise ZlError("RUN-012", "Reset All is possible only between tests",
                               f"It is {self.state}.", "Stop the test first.")  # fmt: skip
             self._move(RunState.RESETTING)
-            for w in self._watch.values():
-                w.client.close()
-            self._watch = {}
-            self.generation = self._next_generation()  # old commands are refused from now
-            with ThreadPoolExecutor(8, thread_name_prefix="reset") as pool:
-                rows = list(pool.map(self._reset_revive, self.devices.all()))
-            if self.own is not None:  # this PC's cards a test changed go back too
-                rows.append(self._reset_one(self.own()[0]))
-            # a node that was active (a broadcast) raised its own generation in its safe
-            # stop: ours goes above it, or our next command would be "old" (DSC-011)
-            self.generation = self._next_generation()
-            self._end_broadcast("Reset All")  # every node stopped everything (F18)
-            ok = all(r["clean"] for r in rows)
-            self.reset_result = {"ok": ok, "updated_utc": utc_now(), "devices": rows}
-            if not ok:
+            try:
+                return self._reset_all()
+            except Exception as e:  # GAP-292: a full disk (the command count) left it there
+                # for good, with Start and Reset All refused until the program was restarted
+                fix = "Free some disk space if it is full, then press Reset All again."
+                self.fault = self.fault or {
+                    "device": None, "reason": f"Reset All did not finish: {e!r}",
+                    "at_utc": utc_now(), "last_ok_utc": None, "run_id": None}  # fmt: skip
+                self._event("ZL-SYS-008", "error", "Reset All did not finish", why=repr(e),
+                            fix=fix)  # fmt: skip
                 self._move(RunState.FAULT)
-                for r in rows:
-                    if not r["answered"]:  # opens the power-cycle action (F22)
-                        self._event("ZL-DSC-014", "error", f"{r['device']} did not answer the "
-                                    "reset", r["device"])  # fmt: skip
-                return self.reset_result
-            self.fault = None
-            self._move(RunState.IDLE)
-            self._on_finished()  # the problems of the stopped test are resolved (F21)
+                raise ZlError("SYS-008", "Reset All did not finish", repr(e), fix) from e
+
+    def _reset_all(self) -> dict[str, Any]:
+        self.reset_result = None  # the one before says nothing about this one (G-13)
+        for w in self._watch.values():
+            w.client.close()
+        self._watch = {}
+        self.generation = self._next_generation()  # old commands are refused from now
+        with ThreadPoolExecutor(8, thread_name_prefix="reset") as pool:
+            rows = list(pool.map(self._reset_revive, self.devices.all()))
+        if self.own is not None:  # this PC's cards a test changed go back too
+            rows.append(self._reset_one(self.own()[0]))
+        # a node that was active (a broadcast) raised its own generation in its safe
+        # stop: ours goes above it, or our next command would be "old" (DSC-011)
+        self.generation = self._next_generation()
+        self._end_broadcast("Reset All")  # every node stopped everything (F18)
+        ok = all(r["clean"] for r in rows)
+        self.reset_result = {"ok": ok, "updated_utc": utc_now(), "devices": rows}
+        if not ok:
+            self._move(RunState.FAULT)
+            for r in rows:
+                if not r["answered"]:  # opens the power-cycle action (F22)
+                    self._event("ZL-DSC-014", "error", f"{r['device']} did not answer the "
+                                "reset", r["device"])  # fmt: skip
             return self.reset_result
+        self.fault = None
+        self._move(RunState.IDLE)
+        self._on_finished()  # the problems of the stopped test are resolved (F21)
+        return self.reset_result
 
     def _reset_revive(self, dev: Device) -> dict[str, Any]:
         """2026-10-17 user ("바로 deinit든 재시작이 되게 깔끔하게 만드는게 리셋"): a PC
@@ -791,7 +969,10 @@ class RunController:
             return row
         # the node is up on its PC; the way to it (e.g. the WAN-side PC's own DHCP for the
         # router WAN) takes a little longer: wait for it to answer before the reset
-        now = self.devices.get(dev.name)
+        try:
+            now = self.devices.get(dev.name)
+        except ZlError as e:  # taken off the list meanwhile
+            return {**row, "fix": f"{e.what}: press Reset All again."}
         end = time.monotonic() + REVIVE_WAIT_S
         while time.monotonic() < end and self._answering(now) is None:
             time.sleep(3.0)
@@ -895,6 +1076,7 @@ class RunController:
             "reset": self.reset_result,
             "precheck": self.idle_check.to_dict() if self.idle_check else None,
             "result": self.result,
+            "unreported": list(self._unreported),  # tests whose report is owed (CTL-007)
         }
 
     def live(self) -> dict[str, Any]:
@@ -997,6 +1179,7 @@ class RunController:
             self._baseline = chosen == BASELINE  # 05 4.6.3
             self.run_id = cl.run_id = run_id
             infos = self._open_devices()
+            self._opened = True
             self._versions_seen = _versions_of(infos, self._raw_plan)  # 02 10 versions (F24)
             self._links_seen = _links_of(infos)  # 02 10 links_at_start (F24)
             self._fill_test_cards(infos)  # GAP-99 2: before the plan is used anywhere
@@ -1034,11 +1217,14 @@ class RunController:
                 try:
                     health = client.get("/v1/health")
                 except ZlError as e:
-                    raise _unreachable(e, dev.host) from e
+                    raise self._unreachable(e, dev.host) from e
                 w.boot_id, w.build = str(health.get("boot_id")), health.get("build")
                 _same_node(name, dev.device_id, health, self.build)
                 self._catch_up_generation(name, health)
                 infos[name] = info = client.get("/v1/info")
+                # GAP-302: what this PC has to tell from before this start is not this test's
+                hb = get_heartbeat(client, timeout_s=CHECK_TIMEOUT_S)
+                self._forward_events(w, hb.get("events") or [], before=True)
             except ZlError as e:
                 raise DeviceError(name, e) from e
             mod = next((m for m in info.get("modules") or [] if m.get("id") == module), None)
@@ -1305,23 +1491,47 @@ class RunController:
     def _route_to_wan(self) -> None:
         """13 1 (GAP-88): the Controller's route to the router WAN side (B: 10.0.0.0/24)
         through its test NIC; told once when it had to be added. 2026-11-26: a sender
-        that moved to another range (core/blocks/wan_nets) gets the route to that one."""
+        that moved to another range (core/blocks/wan_nets) gets the route to that one.
+        On Windows nothing has to be added (GAP-319): only what ``_unreachable`` told at a
+        check before is looked at again."""
         moved = sorted({n for d in self.devices.all() if (n := net_of(d.host)) and n != WAN_B})
         for subnet in moved:
             got = self.wan_route_to(subnet)
             if "now through" in got:
                 self._event("ZL-INFO", "info", got)
-        done = self.wan_route()
+        subnet, done = WAN_B, self.wan_route()
+        if not done and self._no_way_to:
+            subnet = self._no_way_to
+            way = way_there(subnet)
+            done = way.blocked or (f"{subnet} goes through the router again" if way.free else "")
+        if done:
+            self.route_said(done, subnet)
+
+    def route_said(self, done: str, subnet: str = WAN_B) -> None:
+        """What came of the way to ``subnet``: NET-023 with its button while there is none;
+        both close once there is one (2026-12-04: raised while this PC's cable was out, it
+        stayed open after the cable came back and the route worked again)."""
         failed = "could not" in done
-        if "now through" in done or (not failed and self._wan_route_failed):
-            # 2026-12-04: raised while this PC's cable was out (idle checks), NET-023 stayed
-            # open after the cable came back and the route worked again
+        if "now through" in done or (not failed and self._no_way_to):
             self._event("ZL-INFO", "info", done, clears=["ZL-NET-023"])
-        self._wan_route_failed = failed
+        self._no_way_to = subnet if failed else ""
         if failed:  # a button instead of a command (2026-10-22 user:
             # "사용자가 매뉴얼로 돌리기 힘들어 버튼으로 하는게 좋아")
             add = {"id": "add", "label": "Add the route (Windows asks once)"}
-            self._event("ZL-NET-023", "warn", done, choose="wan_route", choices=[add])
+            self._event("ZL-NET-023", "warn", done, choose="wan_route", choices=[add],
+                        ask={"subnet": subnet})  # fmt: skip
+
+    def _unreachable(self, e: ZlError, host: str) -> ZlError:
+        """A PC that does not answer: when its address is on the router WAN side and this
+        PC's own way there is what is wrong, the fix says what to do about that (2026-10-22:
+        after a restart the route was gone; the screen said only "check the cable")."""
+        subnet = net_of(host)  # any range the sender may have moved to (core/blocks/wan_nets)
+        if not e.code.endswith("DSC-014") or subnet is None:
+            return e
+        way = way_there(subnet)
+        if way.blocked:
+            self.route_said(way.blocked, subnet)
+        return ZlError(e.code, e.what, e.why, way.fix, e.detail) if way.fix else e
 
     def _no_ip_conflict(self, name: str, w: DeviceWatch, info: dict[str, Any]) -> str:
         """09 SND-013: the address of the PC behind the router (the sender on the WAN
@@ -1624,6 +1834,8 @@ class RunController:
     def _mode_detected(self) -> str | None:
         """02 10 ``dut.mode_detected``: no router in the test (a LAN-side sender, or a
         baseline, GAP-113) has none."""
+        if self._nat is None:  # a recovered test: what its checks found is gone (GAP-292)
+            return None
         if self._nat:
             return "NAT"
         return None if self._lan_sender or self._baseline else "Bridge"
@@ -1877,7 +2089,6 @@ class RunController:
                 if w.device.name not in receivers:
                     with contextlib.suppress(ZlError):
                         self._heartbeat(w)
-            self._fail_without_player(receivers)
             done = True
             for name in receivers:
                 try:
@@ -1892,6 +2103,8 @@ class RunController:
                 failed_since.pop(name, None)
                 data = (hb.get("module_data") or {}).get(self._rules.heartbeat_key) or {}
                 done = done and bool(self._rules.measuring(data))
+            # with this round's answers: a tablet without a picture measures on (GAP-304)
+            self._fail_without_player(receivers)
             if done:
                 return
             time.sleep(0.5)
@@ -1901,6 +2114,7 @@ class RunController:
             if self._watch[n].last_error
         )
         ready, missing = self._warmup_split(receivers)
+        self._fail_without_player(receivers)  # said with these last answers (GAP-304)
         if ready and not missing:
             return  # 2026-11-21 review: the last one finished right at the deadline
         # before the Router Logger: a restart primed is not a router problem to record
@@ -1964,6 +2178,7 @@ class RunController:
                     f"while {', '.join(again.ready)} did: the router passes no multicast to "
                     "them; starting again primed (S-18 Auto)")  # fmt: skip
         self._stop_devices(keep_send=False)
+        self._no_player = {}  # of the first try's players (G-13)
         self._plan = again.plan
         for w in self._wireless.values():  # unicast: M2U means nothing here (K-14)
             w["m2u"] = {"state": "n/a", "why": "primed unicast"}
@@ -1978,21 +2193,23 @@ class RunController:
         """GAP-268 (2026-12-12 user, "시작 실패로 멈춤"; 09 RCV-019): a receiving PC whose
         player did not start at all fails the start. R20261212-175251 ran 30 minutes with
         the T460's Agent Desktop missing its iptv player and the T460 all grey. No video
-        through the network (2026-11-05 user) still goes on without that receiver."""
-        seen: dict[str, str] = getattr(self, "_no_player", {})
-        name = next((n for n in sorted(receivers) if n in seen), None)
+        through the network (2026-11-05 user) still goes on without that receiver.
+        GAP-304: a tablet that shows no picture too (09 TAB-015), by its own name."""
+        seen: dict[str, tuple[str, str]] = getattr(self, "_no_player", {})
+        tablets = getattr(self._plan, "tablets", None) or {}
+        name = next((n for n in sorted(seen) if n in receivers or n in tablets), None)
         if name is None:
             return
+        code, said = seen[name]
         # as RUN-009: our sentence in why, the node's own reason in detail (2026-12-17
         # receiverPC: test_run_controller found detail empty)
         raise DeviceError(name, ZlError(
-            "RCV-019",
+            code.removeprefix("ZL-"),
             f"Player did not start on {name}",
             f"The player on {name} showed no picture at Start, and playback is a start "
-            f"condition. {name} said: {seen[name]}",
-            "Check Agent Desktop on that PC (its window and desktop.log), then press "
-            "Start again.",
-            detail=seen[name],
+            f"condition. {name} said: {said}",
+            PLAYER_ADVICE[code],
+            detail=said,
         ))  # fmt: skip
 
     def _warmup_split(self, receivers: set[str]) -> tuple[list[str], list[str]]:
@@ -2022,9 +2239,15 @@ class RunController:
             self._event(err.code, "error", f"Start failed: {err.what}", device)
         if self.state is RunState.PREPARING:
             self._move(RunState.STOPPING)
-        if self._plan is not None and self._rules is not None and self._watch:
-            self._stop_devices(keep_send=self._bc is not None)  # a broadcast that is on stays
-        self._write_state("finished")
+        if self._opened and self._plan is not None and self._rules is not None:
+            try:
+                self._stop_devices(keep_send=self._bc is not None)  # a broadcast that is on stays
+            except Exception as e:  # GAP-292: never left in STOPPING, where all is refused
+                self._event("ZL-SYS-008", "error", f"The PCs were not all stopped: {e!r}; "
+                            "press Reset All")  # fmt: skip
+        self._measure_start = None
+        with contextlib.suppress(OSError):  # a full disk never keeps it STOPPING (GAP-289)
+            self._write_state("finished")
         self._move(RunState.IDLE)
 
     # ---------------------------------------------------------------- running
@@ -2036,6 +2259,8 @@ class RunController:
         safe-stopped like a lost PC: the report is made from what came (INCOMPLETE)."""
         try:
             self._run_rounds()
+        except _NotFinished:
+            return  # said, the PCs stopped, FAULT (GAP-289)
         except Exception as e:
             self._event("ZL-CTL-010", "error", f"The test loop stopped unexpectedly: {e!r}",
                         run_id=self.run_id or "")  # fmt: skip
@@ -2048,14 +2273,12 @@ class RunController:
                                   "run_id": self.run_id}  # fmt: skip
                     self._move(RunState.SAFE_STOP)
                     self._stop_reason = f"internal_error: {type(e).__name__}"
-                    self._finish(safe=True)
-                except Exception as e2:  # the report itself failed too (the same cause)
-                    self._event("ZL-CTL-010", "error", f"Safe stop failed: {e2!r}; the PCs "
-                                "are stopped, the run is left for Reset All")  # fmt: skip
-                    with contextlib.suppress(Exception):
-                        self._stop_devices(keep_send=False)
-                    with contextlib.suppress(Exception):
-                        self._write_state("finished")
+                    self._end(safe=True)  # GAP-292: with [Retry report], as every end
+                except _NotFinished:
+                    return  # said, the PCs stopped, FAULT
+                except Exception as e2:  # the end itself broke: never silent
+                    self._event("ZL-CTL-010", "error", f"Safe stop failed: {e2!r}; the "
+                                "run is left for Reset All")  # fmt: skip
                     # never left half-way for good: SAFE_STOP -> REPORTING -> FAULT (F11)
                     if self._state_now() is RunState.SAFE_STOP:
                         self._move(RunState.REPORTING)
@@ -2090,7 +2313,7 @@ class RunController:
                 if self._stop_asked:  # a node asked for the test to end (RCV-008)
                     self._move(RunState.STOPPING)
                     self._stop_reason, self._stop_asked = self._stop_asked, ""
-                    self._finish(safe=False)
+                    self._end(safe=False)
                     return
                 self._doing = "getting the 5-minute results"
                 self._pull_summaries()
@@ -2101,7 +2324,7 @@ class RunController:
                 if self._module_steps(elapsed):
                     self._move(RunState.STOPPING)
                     self._stop_reason = "all_cases_done"  # every case was done
-                    self._finish(safe=False)
+                    self._end(safe=False)
                     return
                 self._doing = "between rounds"
                 # a test of cases ends when its cases are done, never at the planned time
@@ -2111,7 +2334,7 @@ class RunController:
                 if elapsed >= limit:
                     self._move(RunState.STOPPING)
                     self._stop_reason = "took_too_long" if cases else "planned_time_reached"
-                    self._finish(safe=False)
+                    self._end(safe=False)
                     return
 
     def _module_steps(self, elapsed: float) -> bool:
@@ -2278,8 +2501,9 @@ class RunController:
                     f"it off during the test is advised (it can hold up sending).{why}",
                     self._plan.sender)  # fmt: skip
 
-    def _forward_events(self, w: DeviceWatch, events: list[Any]) -> None:
-        """The node's warnings and errors go on our bus too (02 5 ``events``, 20 GAP-40)."""
+    def _forward_events(self, w: DeviceWatch, events: list[Any], before: bool = False) -> None:
+        """The node's warnings and errors go on our bus too (02 5 ``events``, 20 GAP-40).
+        ``before``: they are from before this start; shown, but no part of this test."""
         # this PC's own node (throughput) shares our bus (12 4-1): its events are on it
         # already, and its heartbeat carries ours too. 2026-10-17: forwarding them again
         # put every PC's warning back on the bus as "this-pc", round after round (43,433).
@@ -2288,13 +2512,16 @@ class RunController:
             if not isinstance(e, dict):
                 continue
             if own:
-                if not e.get("device") and not (e.get("data") or {}).get("from_node"):
+                if not (before or e.get("device") or (e.get("data") or {}).get("from_node")):
                     self._note_trouble(w.device.name, str(e.get("code", "")),
                                        e.get("data") or {})  # fmt: skip
+                    self._ends_the_test(w.device.name, e)
                 continue
             who = self._hung_on(w.device.name, e.get("data") or {})
-            self._note_trouble(who, str(e.get("code", "")), e.get("data") or {})
-            if e.get("code") == "ZL-SND-025" and w.device.name == self._plan.sender:
+            if not before:
+                self._note_trouble(who, str(e.get("code", "")), e.get("data") or {})
+            if (e.get("code") == "ZL-SND-025" and w.device.name == self._plan.sender
+                    and not before):  # fmt: skip
                 self._advise_sender_wifi({"links": w.links or []}, str(e.get("text", "")))
             clears = (e.get("data") or {}).get("clears")
             # GAP-259: the sender's Wi-Fi turned off and back on for the test is said too
@@ -2305,24 +2532,40 @@ class RunController:
                 "error" if e["level"] == "error" else "warn" if e["level"] == "warn" else "info"
             )
             text = str(e.get("text", ""))
-            if e.get("code") == "ZL-NET-015" and getattr(self._rules, "changes_links", False):
+            sets_links = getattr(self._rules, "changes_links", False)
+            if e.get("code") == "ZL-NET-015" and sets_links:
                 # the test sets the cards' speeds: a card goes down and up with each one
                 level, text = "info", f"{text} (the test changes link speeds, only noted)"
-            elif e.get("code") in NOTED_OFF_TEST and not self._on_test_nic(w.device.name, e):
+            elif sets_links and _moved_by_the_test(e):
+                level, text = "info", f"{text} (the test changes the Wi-Fi, only noted)"
+            elif e.get("code") in NOTED_OFF_TEST and not self._on_test_nic(who, e):
                 # 2026-12-03: a card not in the test changing channel (the T460's home
                 # Wi-Fi) is noted, as its link going down is
                 level, text = "info", f"{text} (not a test network card, only noted)"
-            data = {**(e.get("data") or {}), "from_node": True, "run_id": self.run_id or ""}
+            run_id = "" if before else self.run_id or ""
+            data = {**(e.get("data") or {}), "from_node": True, "run_id": run_id}
             ev = Event(str(e.get("code", "ZL-INFO")), level, text, device=who, data=data)
             self.bus.publish(ev)
+            if before:
+                continue
+            if ev.code in WIFI_MOVES and who != w.device.name:  # a tablet: its row says it too
+                _keep_wifi_move(w.relayed_moves.setdefault(who, []), data.get("nic"),
+                                wifi_side(e, "before"), wifi_side(e, "after"),
+                                self._measure_start)  # fmt: skip
             if level == "error":
                 w.last_error = f"{ev.code} {text}"
-            if ev.code == "ZL-RCV-019" and self.state is RunState.PREPARING:
-                self.__dict__.setdefault("_no_player", {})[w.device.name] = text  # GAP-268
-            if ev.code == "ZL-RCV-008" and level == "error":
-                self._stop_asked = f"disk_low: {w.device.name}"  # F10 automatic stop
-            if ev.code == "ZL-RCV-009" and level == "error":  # no file can be written
-                self._stop_asked = f"file_write_failed: {w.device.name}"
+            if ev.code in PLAYER_ADVICE and self.state is RunState.PREPARING:
+                self.__dict__.setdefault("_no_player", {})[who] = (ev.code, text)  # GAP-268
+            self._ends_the_test(w.device.name, e)
+
+    def _ends_the_test(self, device: str, event: dict[str, Any]) -> None:
+        """F10 automatic stop: a node that can write no more has stopped its part; the test
+        ends in order, with its report (RCV-008 a full disk, RCV-009 no file at all, SYS-001
+        no memory left)."""
+        why = {"ZL-RCV-008": "disk_low", "ZL-RCV-009": "file_write_failed",
+               "ZL-SYS-001": "memory_low"}.get(str(event.get("code")))  # fmt: skip
+        if why and event.get("level") == "error":
+            self._stop_asked = f"{why}: {device}"
 
     def _hung_on(self, host: str, data: dict[str, Any]) -> str:
         """The device an event of ``host``'s node is about: a tablet that hangs on it
@@ -2347,8 +2590,10 @@ class RunController:
 
     # ---------------------------------------------------------------- trouble windows (05 5.3)
 
-    def _note_trouble(self, device: str, code: str, data: dict[str, Any]) -> None:
-        """Open, extend or close this device's trouble windows (Controller time). A
+    def _note_trouble(self, device: str, code: str, data: dict[str, Any],
+                      now: float | None = None) -> None:  # fmt: skip
+        """Open, extend or close this device's trouble windows (Controller time; ``now``:
+        when it was, on the run clock, for a recovered test). A
         module's ``trouble_targets`` may say which receivers a sender event is for (a
         channel, a primed flow's receiver): its window is kept under each of them, else
         under the device (the sender's then counts for every receiver)."""
@@ -2357,12 +2602,12 @@ class RunController:
             return
         targets_of = getattr(self._rules, "trouble_targets", None)
         targets = targets_of(self._plan, device, data) if targets_of is not None else None
+        now = time.monotonic() if now is None else now
         for owner in [device] if targets is None else targets:
-            self._note_trouble_of(owner, device, code, data, of)
+            self._note_trouble_of(owner, device, code, data, of, now)
 
     def _note_trouble_of(self, owner: str, device: str, code: str, data: dict[str, Any],
-                         of: Any) -> None:  # fmt: skip
-        now = time.monotonic()
+                         of: Any, now: float) -> None:  # fmt: skip
         mine = self._windows.setdefault(owner, {})
         for cleared in data.get("clears") or []:
             for kind_of, ws in mine.items():
@@ -2463,8 +2708,11 @@ class RunController:
         end = at if until is None else until
         node = self._node(device) if self._plan is not None else device
         sender = self._plan.sender if self._plan is not None else None
+        marks = getattr(self._rules, "trouble_marks", ())  # they say nothing of a loss
         for dev, kinds in self._windows.items():
             for kind, ws in kinds.items():
+                if kind in marks:
+                    continue
                 # the receiver's own windows (a sender flow's for it, 2026-11-27 too), its
                 # PC's, and the whole sender's
                 if dev not in (node, device) and not (dev == sender and kind.startswith("sender")):
@@ -2482,7 +2730,7 @@ class RunController:
             view_of = getattr(self._rules, "live_view", None)
             view = view_of(self._plan) if view_of and self._plan is not None else {}
             self._trouble_cols = [c for c in view.get("columns") or [] if isinstance(c, dict)]
-        marks, values = [], {}
+        marks, values, routers = [], {}, False
         for c in self._trouble_cols:
             v = rec.get(str(c.get("key")))
             if v is None:
@@ -2496,6 +2744,8 @@ class RunController:
             values[str(c["key"])] = v
             if (c.get("bad") or c.get("warn")) and v > 0:
                 marks.append(str(c.get("label")))
+                own = rec.get(str(c.get("own"))) or 0  # the receiving PC's share (GAP-321)
+                routers = routers or (bool(c.get("router")) and v > own)
             elif c.get("bad_zero") and v == 0:
                 marks.append(f"no {c.get('label')}")
         if not marks:
@@ -2509,6 +2759,8 @@ class RunController:
             del eps[:-EPISODES_KEPT]
         last["end_e"], last["seconds"] = e, int(last["seconds"]) + 1
         last["what"] = sorted({*last["what"], *marks})
+        if routers:  # the page's side hint (GAP-303)
+            last["router"] = True
         evidence_of = getattr(self._rules, "second_evidence", None)  # GAP-149
         if evidence_of is not None:
             seen = list(last.get("evidence") or [])
@@ -2551,12 +2803,10 @@ class RunController:
         sender = getattr(self._plan, "sender", None)
         for owner, kinds in self._windows.items():
             for kind, ws in kinds.items():
-                own = (
-                    kind in ("receiver_link", "busy", "screen", "sender", "sender_slow")
-                    and owner == device
-                )  # a sender flow's window for this receiver (2026-11-27)
-                if not own and (kind in ("receiver_link", "screen") or owner != sender):
-                    continue  # the sender's windows count for every receiver
+                # its own (a sender flow's window for this receiver too, 2026-11-27); the
+                # sender's count for every receiver
+                if owner != device and (kind in ("receiver_link", "screen") or owner != sender):
+                    continue
                 end = float("inf")  # still open
                 out.setdefault(kind, []).extend(
                     (float(a), end if b is None else float(b)) for a, b, _ in ws
@@ -2573,55 +2823,61 @@ class RunController:
             return
         self._pending = [x for x in self._pending if x not in ready]
         split = getattr(self._rules, "cell_trouble", None)
-        with (self._run_dir / "summaries.jsonl").open("a", encoding="utf-8") as f:
-            for _, name, s in ready:
-                device = str(s.get("device", name))
-                if split is not None:
-                    key = (device, int(s.get("ch") or 0))
-                    s = {**s, "trouble": split(s, self._seconds.get(key, {}),
-                                               self._windows_for(device))}  # fmt: skip
-                f.write(json.dumps({"node": name, **s}, ensure_ascii=False) + "\n")
-                if not in_plan(s, self._plan.duration_s):
-                    continue  # the stop's tail after the planned end: kept, not judged
-                self._summaries.setdefault(device, []).append(s)
-                color, why = self._rules.cell_color(s, self._plan.jitter_warn_ms)
-                values_of = getattr(self._rules, "cell_values", None)
-                self._cells.setdefault(device, []).append(
-                    {
-                        "index": s.get("index"),
-                        "partial": s.get("partial"),
-                        "color": color.value,
-                        "reasons": list(why),
-                        "start_elapsed_s": s.get("start_elapsed_s"),
-                        "duration_s": s.get("duration_s"),
-                        "values": values_of(s) if values_of else [],  # the box's own values
-                    }
-                )
+        for _, name, s in ready:
+            device = str(s.get("device", name))
+            if split is not None:
+                key = (device, int(s.get("ch") or 0))
+                s = {**s, "trouble": split(s, self._seconds.get(key, {}),
+                                           self._windows_for(device))}  # fmt: skip
+            self._unwritten.append(json.dumps({"node": name, **s}, ensure_ascii=False) + "\n")
+            if not in_plan(s, self._plan.duration_s):
+                continue  # the stop's tail after the planned end: kept, not judged
+            self._summaries.setdefault(device, []).append(s)
+            color, why = self._rules.cell_color(s, self._plan.jitter_warn_ms)
+            values_of = getattr(self._rules, "cell_values", None)
+            self._cells.setdefault(device, []).append(
+                {
+                    "index": s.get("index"),
+                    "partial": s.get("partial"),
+                    "color": color.value,
+                    "reasons": list(why),
+                    "start_elapsed_s": s.get("start_elapsed_s"),
+                    "duration_s": s.get("duration_s"),
+                    "values": values_of(s) if values_of else [],  # the box's own values
+                }
+            )
+        self._save_summaries()  # last: a full disk loses none of them (GAP-292)
+
+    def _save_summaries(self) -> None:
+        """summaries.jsonl (02 6): the lines it does not have yet."""
+        if not self._unwritten:
+            return
+        assert self._run_dir is not None
+        _append_lines(self._run_dir / "summaries.jsonl", self._unwritten)
+        self._unwritten = []
+        if times := self._timeline():  # also for a recovery (GAP-302), not only at the end
+            _atomic_json(self._run_dir / "timeline.json", times)
+
+    def _save_rest(self) -> None:
+        """What the second analysis reads and the run folder does not have yet: the last
+        summaries, the receivers' times and the events (GAP-292)."""
+        assert self._run_dir is not None
+        self._save_summaries()
+        _atomic_json(self._run_dir / "timeline.json", self._timeline())
+        with self._run_log_lock:
+            self._write_events()
 
     def _note_wifi(self, w: DeviceWatch, links: list[dict[str, Any]]) -> None:
         """Remember Wi-Fi channel/width/band/BSSID changes of this run (02 2-1)."""
-        keys = ("channel", "width_mhz", "band", "bssid")
         for x in links:
-            nic, b = str(x.get("nic")), x.get("wifi")
-            if not isinstance(b, dict):
+            nic, now = str(x.get("nic")), x.get("wifi")
+            if not isinstance(now, dict):
                 continue  # a drop: compare the next reading with the one before it
-            a = w.wifi_seen.get(nic)
-            w.wifi_seen[nic] = b
-            if a is None:
-                continue
-            old, new = {k: a.get(k) for k in keys}, {k: b.get(k) for k in keys}
-            if old != new:
-                elapsed = time.monotonic() - self._measure_start if self._measure_start else 0.0
-                w.wifi_changes.append(
-                    {
-                        "elapsed_s": round(elapsed, 1),
-                        "ts_utc": utc_now(),
-                        "nic": x.get("nic"),
-                        "from": old,
-                        "to": new,
-                    }
-                )
-                del w.wifi_changes[:-100]  # a fixed size for 100 h (11-ui 1.4)
+            last = w.wifi_seen.get(nic, {})
+            w.wifi_seen[nic] = known(last, now)
+            if moved(last, now, *SPOT, "bssid"):
+                _keep_wifi_move(w.wifi_changes, x.get("nic"), last, w.wifi_seen[nic],
+                                self._measure_start)  # fmt: skip
 
     def _pull_summaries(self) -> None:
         assert self._run_dir is not None
@@ -2652,7 +2908,39 @@ class RunController:
         self._event("ZL-DSC-014", "error", f"Device lost: {reason} — stopping everything")
         self._move(RunState.SAFE_STOP)
         self._stop_reason = f"device_lost: {reason}"
-        self._finish(safe=True)
+        self._end(safe=True)
+
+    def _end(self, safe: bool) -> dict[str, Any]:
+        """20 GAP-289: a full disk (or any error) while the test is finished left the run in
+        STOPPING for good, where Start and Reset All are refused. The PCs are stopped, it is
+        said once with [Retry report], and the run goes to FAULT. run-state.json stays as it
+        was: the retry, or the next Controller start, makes the recovery report from it."""
+        try:
+            return self._finish(safe)
+        except Exception as e:
+            why = f"The test {self.run_id} ended but its report could not be made: {e!r}"
+            with contextlib.suppress(Exception):
+                self._stop_devices(keep_send=False)
+            with contextlib.suppress(Exception):
+                self._end_broadcast("the test could not be finished")
+            self._measure_start = None
+            if (self.result or {}).get("run_id") != self.run_id:
+                self.result = None  # the test before's: never shown as this one's (GAP-292)
+            with self._run_log_lock:
+                self._run_t0 = None  # its events end here, as with a report
+            if self.fault is None:
+                self.fault = {"device": None, "reason": why, "at_utc": utc_now(),
+                              "last_ok_utc": None, "run_id": self.run_id}  # fmt: skip
+            if self._state_now() in (RunState.STOPPING, RunState.SAFE_STOP):
+                self._move(RunState.REPORTING)
+            if self._state_now() is RunState.REPORTING:
+                self._move(RunState.FAULT)
+            with contextlib.suppress(Exception):
+                self._on_finished()
+            # after the test's own problems were resolved: this one stays until the retry
+            self._report_failed(str(self.run_id), f"{why} (its data is kept)", self._owed())
+            raise _NotFinished("CTL-007", "Report could not be made", why,
+                               "Free some disk space, then press Retry report.") from e  # fmt: skip
 
     def _finish(self, safe: bool) -> dict[str, Any]:
         self._halt.set()
@@ -2670,18 +2958,23 @@ class RunController:
             # SND-015 (2026-11-21, a test that failed on Linux and Windows): the test's hold
             # (S-56: to the planned end + 10 min) stayed on the sender until the broadcast's
             # first keep-alive a second later; a Controller gone right then left the
-            # broadcast without an owner for 10 minutes. A heartbeat without a hold ends it
-            w = self._watch.get(str(self._plan.sender))
-            if w is not None:
+            # broadcast without an owner for 10 minutes. A heartbeat without a hold ends it.
+            # GAP-302: the receivers' too (a tablet's last seconds not kept, RCV-018): read
+            # by the next Start, they were in that test's report
+            for w in self._watch.values():
                 with contextlib.suppress(ZlError):  # its stop's events are this test's
                     self._forward_events(w, get_heartbeat(w.client).get("events") or [])
         if safe:
             self._end_broadcast("the test stopped safely")
-        self._pull_summaries()
-        self._judge_pending(force=True)  # nothing waits after the stop (05 5.3)
+        # GAP-292: a full disk costs no result. What cannot be saved stays in memory, the
+        # verdict is this test's own, and [Retry report] writes it all when there is room
+        with contextlib.suppress(OSError):
+            self._pull_summaries()
+        with contextlib.suppress(OSError):
+            self._judge_pending(force=True)  # nothing waits after the stop (05 5.3)
         self._move(RunState.REPORTING)
         measured = time.monotonic() - (self._measure_start or time.monotonic())
-        completed = not safe and self._stop_reason in ("planned_time_reached", "all_cases_done")
+        completed = not safe and self._stop_reason in RAN_TO_ITS_END
         result = judge_run(
             self._rules,
             self._plan,
@@ -2710,18 +3003,27 @@ class RunController:
         result["changes_since_previous"] = self._changes(result)  # F24
         tablets = {str(r.get("device")) for r in ((self._raw_plan or {}).get("devices") or {})
                    .get("receivers") or [] if r.get("serial")}  # fmt: skip
-        result["measurement_trust"] = measurement_trust(result, self._summaries, tablets)  # F25
+        result["measurement_trust"] = measurement_trust(  # F25
+            result, self._summaries, tablets, list(self._run_events)
+        )
+        self.result = result  # first: a retry makes the report from it (GAP-292)
+        failed = ""
         try:
+            self._save_rest()
             write_report(self._run_dir, result, self._raw_plan)
         except Exception as e:  # 09 CTL-007 (2026-11-21 review): the run stayed REPORTING
-            self._report_failed(str(self.run_id), f"The report of {self.run_id} could not be "
-                                f"made: {e!r} (its data is kept)")  # fmt: skip
-        self._write_state("finished")
-        self.result = result
+            failed = f"The report of {self.run_id} could not be made: {e!r} (its data is kept)"
+        else:
+            # not saved: the next service start finds the report and only notes the end.
+            # With no report it stays "running", so that start makes one
+            with contextlib.suppress(OSError):
+                self._write_state("finished")
         self._event("ZL-INFO", "info", f"Run {self.run_id}: {result['verdict']}")
         self._measure_start = None
         self._move(RunState.FAULT if safe else RunState.IDLE)
         self._on_finished()
+        if failed:  # after the test's own problems were resolved: this one stays
+            self._report_failed(str(self.run_id), failed, self._owed(result))
         self._on_report(str(self.run_id), list(self._watch))  # after the report, never before
         return result
 
@@ -2739,7 +3041,7 @@ class RunController:
         return {"source": {str(ch): display_name(str(f)) for ch, f in files.items()},
                 "source_fallback": []}  # fmt: skip
 
-    def _report_fields(self, result: dict[str, Any]) -> dict[str, Any]:
+    def _report_fields(self, result: dict[str, Any], whole: bool = True) -> dict[str, Any]:
         """summary.json fields beyond the verdict (02 10). Not measured yet -> null."""
         raw = self._raw_plan or {}
         files = raw.get("files") or {}
@@ -2769,7 +3071,7 @@ class RunController:
             **self._sources_report(files),
             "channel_change": self._channel_report(),
             "test_network": "baseline" if self._baseline else "router",
-            "receiver_baseline": self._baseline_report(result),
+            "receiver_baseline": self._baseline_report(result, whole),
             "sender_mode": "always_on"
             if getattr(self._rules, "always_on", lambda p: False)(self._plan)
             else "test_linked",
@@ -2789,14 +3091,15 @@ class RunController:
             },
         }
 
-    def _baseline_report(self, result: dict[str, Any]) -> dict[str, Any]:
+    def _baseline_report(self, result: dict[str, Any], whole: bool) -> dict[str, Any]:
         """02 10 ``receiver_baseline``: a baseline run records each receiver that ran to
-        its planned end (05 4.6.3); every report shows the last one of its receivers."""
+        its planned end (05 4.6.3); every report shows the last one of its receivers.
+        ``whole`` False: a recovered run without all its data records none."""
         of = getattr(self._rules, "baseline_of", None)
         if of is None or self._plan is None:
             return {}
         out: dict[str, Any] = {}
-        done = self._stop_reason in ("planned_time_reached", "all_cases_done")  # no reason yet
+        done = whole and self._stop_reason in RAN_TO_ITS_END  # no reason yet
         keep: dict[str, dict[str, Any]] = {}
         for device in self._rules.receiver_devices(self._plan):
             v = of(self._plan, device, self._summaries.get(device, []))
@@ -2931,20 +3234,23 @@ class RunController:
         Kept in memory for the analysis until the run folder exists."""
         with self._run_log_lock:
             t0 = self._run_t0
-            if t0 is None:
-                return
+            if t0 is None or (e.data.get("from_node") and not e.data.get("run_id")):
+                return  # no test, or a PC's news from before this one (GAP-302)
             if len(self._run_events) < RUN_EVENTS_MAX:
                 self._run_events.append({**e.to_dict(), "run_s": round(time.monotonic() - t0, 3)})
-            if self._run_dir is None:
-                return
-            todo = self._run_events[self._events_written :]
-            try:
-                with (self._run_dir / "events.log").open("a", encoding="utf-8") as f:
-                    for line in todo:
-                        f.write(json.dumps(line, ensure_ascii=False) + "\n")
-                self._events_written += len(todo)
-            except OSError:
-                pass  # the report still has everything in memory
+            with contextlib.suppress(OSError):  # the report has everything in memory
+                self._write_events()
+
+    def _write_events(self) -> None:
+        """events.log: the events it does not have yet (``_run_log_lock`` held)."""
+        if self._run_dir is None:
+            return
+        todo = self._run_events[self._events_written :]
+        if not todo:
+            return
+        _append_lines(self._run_dir / "events.log",
+                      [json.dumps(line, ensure_ascii=False) + "\n" for line in todo])  # fmt: skip
+        self._events_written += len(todo)
 
     def _look_up_router(self) -> None:
         """F14 "DUT 정보": the router under test's UPnP description (controller/dut_info.py),
@@ -2988,12 +3294,15 @@ class RunController:
         except Exception:  # the report goes on without the line
             return None
 
+    def _timeline(self) -> dict[str, float]:
+        """Each receiver's start on the run clock (iptv 2.4), for the second analysis."""
+        return {k: round(statistics.median(v), 3) for k, v in self._offsets.items() if v}
+
     def _first_analysis(self) -> dict[str, Any]:
         """iptv 2.4 first pass (5-minute summaries and events), timeline.json for the
         second pass after the records come. Never changes the verdict."""
         assert self._run_dir is not None
-        offsets = {k: round(statistics.median(v), 3) for k, v in self._offsets.items() if v}
-        _atomic_json(self._run_dir / "timeline.json", offsets)
+        offsets = self._timeline()  # saved with the report (_save_rest)
         data = {"summaries": self._summaries, "events": list(self._run_events), "seconds": None,
                 "offsets": offsets,
                 # 2026-11-28: the first pass had no path, so a primed run's report listed the
@@ -3009,12 +3318,37 @@ class RunController:
         self.bus.publish(Event(code, level, text, device=device, data=payload))
 
 
+class _NotFinished(ZlError):
+    """The test ended without its report (CTL-007); everything about it was said."""
+
+
 class _RetryPrimed(Exception):
     """Warm-up: only tablets have no video by multicast; start again primed."""
 
     def __init__(self, plan: Any, missing: list[str], ready: list[str]) -> None:
         super().__init__("retry primed")
         self.plan, self.missing, self.ready = plan, missing, ready
+
+
+def _append_lines(path: Path, lines: list[str]) -> None:
+    """All of ``lines`` at the end of ``path``, or none: what a full disk cut off is taken
+    back, so each line is there once when there is room again. A line that a crash cut is
+    never glued to the next one (GAP-292)."""
+    data = "".join(lines).encode("utf-8")
+    if not data:
+        return
+    size = path.stat().st_size if path.exists() else 0
+    if size:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            data = data if f.read(1) == b"\n" else b"\n" + data
+    try:
+        with path.open("ab") as f:
+            f.write(data)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.truncate(path, size)
+        raise
 
 
 def _local_ips() -> dict[str, str]:
@@ -3045,6 +3379,7 @@ LIVE_SECONDS = 600  # the live monitor's charts: the last 10 minutes (GAP-119)
 HOLD_MARGIN_S = 600  # S-56: the PCs go on 10 min past the planned end without us (GAP-130)
 AWAY_S = 5.0  # a 1-second loop that took this long: the Controller was away (asleep)
 CASES_OVERRUN = 4  # a test of cases stops only this many times past its estimate
+END_TAIL_S = 60.0  # a test's stop on the PCs takes no longer after its planned end
 CHECK_TIMEOUT_S = 10.0  # a start check's question to a PC: a slow PC still answers
 START_BEAT_S = 1.0  # while a start step waits, every PC hears from us this often
 START_BEAT_WAIT_S = 2.0  # ... each heartbeat waits this long (a busy PC: the next one)
@@ -3075,17 +3410,6 @@ def join_card(cards: list[dict[str, Any]], host: str) -> tuple[str, str | None]:
         except ValueError:
             continue
     return str(cards[0]["nic"]), str(cards[0].get("ssid"))
-
-
-def _unreachable(e: ZlError, host: str) -> ZlError:
-    """A PC that does not answer: when its address is on the router WAN side and this PC
-    has no way there, the fix names the command to type (2026-10-22: after a restart the
-    route was gone; the screen said only "check the cable")."""
-    subnet = net_of(host)  # any range the sender may have moved to (core/blocks/wan_nets)
-    if not e.code.endswith("DSC-014") or subnet is None:
-        return e
-    fix = manual_fix(subnet)
-    return ZlError(e.code, e.what, e.why, fix, e.detail) if fix else e
 
 
 def _no_wifi(what: str, why: str) -> ZlError:
@@ -3137,6 +3461,15 @@ def get_heartbeat(
     return hb
 
 
+def _seconds_between(a: Any, b: Any) -> float:
+    """Seconds from one UTC text to a later one; 0 when one is missing or damaged."""
+    try:
+        t0, t1 = (datetime.fromisoformat(str(x).replace("Z", "+00:00")) for x in (a, b))
+        return max(0.0, (t1 - t0).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     """A kept file as a dict; {} when it is missing or damaged."""
     try:
@@ -3169,7 +3502,10 @@ def _problems_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for e in events:
         if e.get("level") in ("warn", "error"):
             key = (str(e.get("code")), str(e.get("device") or ""))
-            rows.setdefault(key, {"code": key[0], "level": e["level"], "device": key[1]})
+            row = rows.setdefault(key, {"code": key[0], "level": e["level"], "device": key[1],
+                                        "wifi": False})  # fmt: skip
+            if (wifi := about_wifi(e.get("data") or {})) is not None:
+                row["wifi"] = wifi
     return list(rows.values())
 
 
@@ -3196,10 +3532,39 @@ def _links_of(infos: dict[str, dict[str, Any]]) -> dict[str, dict[str, int]] | N
     return {n: v for n, v in out.items() if v} or None
 
 
-NOTED_OFF_TEST = ("ZL-NET-015", "ZL-NET-016", "ZL-NET-017")  # a card not in the test: noted
+# 09 RCV-019 / TAB-015: said while a test starts, they end the start; what to do about each
+PLAYER_ADVICE = {
+    "ZL-RCV-019": "Check Agent Desktop on that PC (its window and desktop.log), then press "
+                  "Start again.",
+    "ZL-TAB-015": "Unlock that tablet, close other video apps on it and keep the ZeroLoss app "
+                  "in front, then press Start again.",
+}  # fmt: skip
+NOTED_OFF_TEST = ("ZL-NET-015", *WIFI_MOVES)  # a card not in the test: noted
 DUT_INFO_WAIT_S = 6.0  # the report waits this long at most for the router's description
 RUN_EVENTS_MAX = 100_000  # events kept for the analysis (100 h, bounded, 11-ui 1.4)
 OFFSET_SAMPLES = 600  # heartbeat samples per receiver for its clock offset (D39)
+
+
+def _moved_by_the_test(event: dict[str, Any]) -> bool:
+    """GAP-309 (R20261030-220216: nine warnings a test): a test that sets its cards' links
+    itself (throughput) moves a Wi-Fi card from band to band, so to another access point,
+    and through its widths. The same access point on another channel is the router's doing."""
+    was, now = wifi_side(event, "before"), wifi_side(event, "after")
+    if event.get("code") not in WIFI_MOVES or not (was and now):
+        return False
+    return moved(was, now, "bssid") or not moved(was, now, "channel", "band")
+
+
+def _keep_wifi_move(kept: list[dict[str, Any]], nic: Any, was: dict[str, Any],
+                    now: dict[str, Any], measure_start: float | None) -> None:  # fmt: skip
+    """One Wi-Fi change of this run, for its device's row (02 2-1 ``wifi_changes``)."""
+    old, new = ({x: side.get(x) for x in (*SPOT, "bssid")} for side in (was, now))
+    if kept and kept[-1]["nic"] == nic and kept[-1]["to"] == new:
+        return  # one move in two events (NET-016 and NET-017)
+    elapsed = time.monotonic() - measure_start if measure_start else 0.0
+    kept.append({"elapsed_s": round(elapsed, 1), "ts_utc": utc_now(), "nic": nic,
+                 "from": old, "to": new})  # fmt: skip
+    del kept[:-100]  # a fixed size for 100 h (11-ui 1.4)
 
 
 EARLIER_RUNS = 30  # R-11: the runs before this one it compares with, newest first ...
@@ -3250,16 +3615,17 @@ def earlier_runs(reports_dir: Path, run_id: str | None) -> list[dict[str, Any]]:
 
 
 def analysis_fields(rules: Any, plan: Any, data: dict[str, Any], stage: str) -> dict[str, Any]:
-    """iptv 2.4 / 02 10: the module's cause candidates; a broken rule set is shown as a
-    missing line, never a failed report."""
+    """iptv 2.4 / 02 10: the module's cause candidates, and the facts that are no cause
+    (GAP-324); a broken rule set is shown as a missing line, never a failed report."""
     of = getattr(rules, "analysis", None)
     if of is None:
-        return {"analysis": [], "analysis_missing": [], "analysis_pass": stage}
+        return {"analysis": [], "analysis_missing": [], "analysis_notes": [],
+                "analysis_pass": stage}  # fmt: skip
     try:
         got = of(plan, data)
         return {"analysis": list(got["findings"]), "analysis_missing": list(got["missing"]),
-                "analysis_pass": stage}  # fmt: skip
+                "analysis_notes": list(got.get("notes") or []), "analysis_pass": stage}  # fmt: skip
     except Exception as e:  # shown in the report, the verdict stands
         why = f"analysis failed: {e!r}"
-        return {"analysis": [], "analysis_pass": stage,
+        return {"analysis": [], "analysis_notes": [], "analysis_pass": stage,
                 "analysis_missing": [{"rule": "all", "why": why}]}  # fmt: skip

@@ -187,6 +187,9 @@ def test_off_or_without_a_program_does_nothing() -> None:
 def test_what_in_a_second_is_a_problem() -> None:
     assert rules.logger_reasons({"lost": 0, "cc": 0, "p1": 0, "jit": 3.0, "pb": "ok"}, 50) == []
     assert rules.logger_reasons({"lost": 1}, 50) == ["lost 1"]  # even one packet
+    # 2026-12-25 user ("순서 뒤바뀜에도 켜지게 해", GAP-291): even one, though none was lost
+    assert rules.logger_reasons({"lost": 0, "reo": 1}, 50) == ["1 packet(s) out of order"]
+    assert rules.logger_reasons({"reo": 0}, 50) == []
     assert rules.logger_reasons({"cc": 2, "p1": 1}, 50) == ["glitch (CC 2, P1 1)"]
     assert rules.logger_reasons({"pb": "glitch"}, 50) == ["glitch (player)"]
     assert rules.logger_reasons({"pb": "freeze"}, 50) == ["picture freeze"]
@@ -237,6 +240,21 @@ def test_a_routers_problem_starts_it_at_once() -> None:
     assert got == [("lost 3", "tablet-1")] and said == []  # still the router's
 
 
+def test_a_capture_tool_or_low_memory_never_keeps_it_from_starting() -> None:
+    """GAP-318: Wireshark left open for the whole test marks the boxes; the router's loss
+    is still the router's, and its log is wanted (16 S-66 names SND, NET-015, SYS-003, RCV-006)."""
+    marks: dict[str, Any] = {"capture": [[0.0, None, "ZL-RCV-013"]],
+                             "memory": [[50.0, None, "ZL-SYS-001"]]}  # fmt: skip
+    for windows in ({"t460-rx": marks}, {"tx": marks}):
+        r, got, said = _logging_run(windows)
+        r._note_logger("t460-rx", {"lost": 3}, 100.0)
+        r._note_logger("t460-rx", {"lost": 0}, 100.0 + ctl.LOGGER_JUDGE_S)
+        assert got == [("lost 3", "t460-rx")] and said == []
+    r, got, _ = _logging_run({"t460-rx": {**marks, "busy": [[90.0, 110.0, "ZL-SYS-003"]]}})
+    r._note_logger("t460-rx", {"lost": 3}, 100.0)
+    assert got == []  # a busy PC is one of S-66's
+
+
 def test_one_that_turns_out_the_senders_is_said() -> None:
     windows: dict[str, Any] = {"tx": {"sender": []}}
     r, got, said = _logging_run(windows)
@@ -261,6 +279,27 @@ def test_a_pc_with_video_goes_on_when_its_tablets_have_none() -> None:
     assert said == [("ZL-NET-003", "tablet-1: no video after warm-up — the test goes on; "
                                    "it counts as nothing received")]  # fmt: skip
     assert started == [("no video during warm-up", "tablet-1")]  # nothing else covers it
+
+
+def test_a_player_that_showed_nothing_is_never_the_routers() -> None:
+    """GAP-304: the tablet's TAB-015 (or a PC's RCV-019) that came with the last answers was
+    not looked at: "no video after warm-up", the Router Logger started, the test went on."""
+    r, said, started = _warming(
+        {"receivers": [{"measuring": True}], "tablets": [{"id": "tablet-1", "measuring": False}]}
+    )
+    r._plan.tablets = {"tablet-1": ("rx", "A1")}
+    r._nat = True  # nor is the start tried again primed: the channel came
+    answer = r._asked
+
+    def asked(name: str) -> dict[str, Any]:
+        r._no_player = {"tablet-1": ("ZL-TAB-015", "no picture in 15 s")}
+        return answer(name)
+
+    r._asked = asked  # type: ignore[method-assign]
+    with pytest.raises(ZlError) as e:
+        r._wait_measuring()
+    assert e.value.code == "ZL-TAB-015" and "tablet-1" in e.value.what
+    assert said == [] and started == []
 
 
 def _warming(
@@ -349,6 +388,7 @@ def test_tablets_without_multicast_start_again_primed_once() -> None:
         r._wait_measuring()
     assert again.value.plan is primed and again.value.missing == ["tablet-1"]
     assert logged == []  # a restart primed is not a router problem for the Router Logger
+    r._no_player = {"tablet-1": ("ZL-TAB-015", "of the first try")}
     r._start_primed(again.value)  # the tablet still has none: named, the test goes on
     assert stopped == [False] and sent == ["tx"] and r._plan is primed
     assert "starting again primed" in said[0][1] and said[-1][0] == "ZL-NET-003"
@@ -362,3 +402,26 @@ def test_tablets_without_multicast_start_again_primed_once() -> None:
     r._on_broadcast = False
     r._nat = False
     assert r._primed_instead(["rx"], ["tablet-1"]) is None  # no NAT: nothing to prime
+
+
+def test_closing_the_controller_stops_the_logging_it_started() -> None:
+    """GAP-298: Start had been pressed and nobody was left to press Stop."""
+    lg, win, _, _ = _logger()
+    lg.close()
+    assert win.pressed == []  # nothing was started
+    assert lg.trigger("lost 5", "tablet-1")
+    lg.close()
+    assert win.pressed == [START, STOP] and lg._halt.is_set()
+    lg.close()
+    assert win.pressed == [START, STOP]  # it is saving: never pressed again
+
+
+def test_the_run_controllers_end_closes_it(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from controller.devices import DeviceList
+    from core.events.bus import EventBus
+
+    rc = ctl.RunController(DeviceList(tmp_path / "d.json"), tmp_path, Path("modules"), EventBus())
+    rc.close()
+    assert rc.router_logger._halt.is_set()

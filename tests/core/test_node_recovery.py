@@ -94,3 +94,104 @@ def test_disk_low_warns_then_stops_the_node(tmp_path: Path) -> None:
         assert any(e.code == "ZL-RCV-008" and e.level == "error" for e in events)
     finally:
         n.stop()
+
+
+def _testing_node(tmp_path: Path) -> tuple[Any, list[Any]]:
+    """A started node in a test, watching ten times a second; what it said."""
+    from core.lifecycle.state_flow import State
+
+    n = node(tmp_path)
+    n.disk_check_s = 0.1  # the watch loop's step
+    events: list[Any] = []
+    n.bus.subscribe(events.append)
+    n.start()
+    n.flow.move(State.STARTING, reason="test")
+    n.flow.move(State.RUNNING, reason="test")
+    return n, events
+
+
+def _soon(pred: Any, limit_s: float = 5.0) -> bool:
+    import time
+
+    end = time.monotonic() + limit_s
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_memory_low_warns_then_stops_the_node(tmp_path: Path, monkeypatch: Any) -> None:
+    """09 SYS-001 (GAP-318): below 15% free a warning with the programs using the most
+    (cleared when it is back), below 5% the node stops itself safely."""
+    from core.lifecycle.state_flow import State
+
+    monkeypatch.setattr("core.node.top_memory", lambda: [{"name": "firefox", "mb": 3600},
+                                                         {"name": "mpv", "mb": 800}])  # fmt: skip
+    n, events = _testing_node(tmp_path)
+    free = {"pct": 40.0}
+    n.mem_free_pct = lambda: free["pct"]
+    n.memory_watch.every_s = 0.3
+
+    def mine(level: str) -> list[Any]:
+        return [e for e in events if e.code == "ZL-SYS-001" and e.level == level]
+
+    try:
+        free["pct"] = 12.0
+        assert _soon(lambda: mine("warn"))
+        (warn,) = mine("warn")
+        assert "12% free" in warn.text and "firefox 3.5 GB, mpv 800 MB" in warn.text
+        assert warn.data["free_pct"] == 12.0 and warn.data["top"][0]["name"] == "firefox"
+        free["pct"] = 30.0
+        assert _soon(lambda: any((e.data or {}).get("clears") == ["ZL-SYS-001"] for e in events))
+        assert str(n.flow.state) == "RUNNING"  # a warning only
+        free["pct"] = 3.0
+        assert _soon(lambda: n.flow.state is State.IDLE)
+        (stop,) = mine("error")
+        assert "3% free" in stop.text and "firefox" in stop.text
+    finally:
+        n.stop()
+
+
+def test_a_capture_program_is_said_while_a_test_runs(tmp_path: Path) -> None:
+    """09 RCV-013 (GAP-318): Wireshark on a test PC is a warning; closed or the test over:
+    cleared. Nothing is looked for between tests."""
+    from core.blocks.capture_watch import CaptureWatch
+    from core.lifecycle.state_flow import State
+
+    have = {"wireshark", "bash"}
+    looks: list[int] = []
+
+    def names() -> set[str]:
+        looks.append(1)
+        return set(have)
+
+    n, events = _testing_node(tmp_path)
+
+    def said() -> list[Any]:
+        return [e for e in events if e.code == "ZL-RCV-013"]
+
+    def cleared() -> list[Any]:
+        return [e for e in events if (e.data or {}).get("clears") == ["ZL-RCV-013"]]
+
+    try:
+        n.capture_watch = CaptureWatch(names, every_s=0.2)
+        assert _soon(said)
+        (warn,) = said()
+        assert warn.level == "warn" and warn.data["programs"] == ["wireshark"]
+        assert warn.text == "External capture tool running: wireshark — it can load this PC"
+        have.discard("wireshark")
+        assert _soon(cleared) and len(said()) == 1
+        have.add("dumpcap")
+        assert _soon(lambda: len(said()) == 2)
+        n.flow.move(State.STOPPING, reason="test")
+        n.flow.move(State.IDLE, reason="test")
+        assert _soon(lambda: len(cleared()) == 2)
+        import time
+
+        time.sleep(0.3)
+        before = len(looks)
+        time.sleep(0.5)
+        assert len(looks) == before  # no test: no looking
+    finally:
+        n.stop()

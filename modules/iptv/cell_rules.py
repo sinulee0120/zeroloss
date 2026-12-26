@@ -32,6 +32,8 @@ class CellInput:
     host_drops: int = 0  # receiver's own socket/NIC drops in the same cell
     scan_lost: int = 0  # lost in seconds the receiver itself scanned for Wi-Fi (R-25)
     down_s: int = 0  # seconds of the cell without data: the tablet app was down (TAB-003)
+    card_s: int = 0  # seconds the stream came in by another card of the PC (RCV-025, GAP-321)
+    card_reo: int = 0  # of reordered, those of the stream's move between the two cards
     jitter_max_ms: float = 0.0
     pdv_pp_ms: float | None = None  # transit delay range in the cell (RFC 5481 PDV)
     wireless: bool = False  # the receiver takes the stream over Wi-Fi (its own PDV limit)
@@ -41,14 +43,19 @@ class CellInput:
     sender_s: int = 0  # seconds of this cell inside a sender trouble window (purple)
     sender_lost: int = 0
     sender_p1: int = 0
+    sender_reo: int = 0
     link_s: int = 0  # seconds inside a wired receiver link-down window (grey)
     link_lost: int = 0
     link_p1: int = 0
+    link_reo: int = 0
     slow_s: int = 0  # seconds inside a sender-slow window (yellow)
     busy_s: int = 0  # seconds inside a PC-busy window, SYS-003 (yellow)
     screen_s: int = 0  # seconds the receiver PC's screen was locked, RCV-006 (yellow)
+    mem_s: int = 0  # seconds a test PC was low on memory, SYS-001 (yellow)
+    cap_s: int = 0  # seconds a capture program ran on a test PC, RCV-013 (yellow)
     jitter_outside_ms: float | None = None  # jitter max outside the windows (None: no split)
     playback_issue_with_clean_packets: bool = False
+    not_playing_s: int = 0  # seconds without any picture (GAP-305)
     join_failures: int = 0  # channel changes whose first packet did not come in 5 s (NET-003)
     leave_not_processed: int = 0  # old group kept coming after the Leave (NET-005)
     warnings: tuple[str, ...] = ()  # e.g. "tablet lock released", "non-video traffic"
@@ -84,8 +91,11 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
         red.append(f"network loss {network_loss}")
     # 2026-12-13 user (GAP-271): "실제 통신사 수신기의 경우에는 reorder 안해서 ... glitch가
     # 발생", "빨간색이겠네, 실제 에러니까": a set-top box takes them as they come
-    if c.reordered > 0:
-        red.append(f"packets out of order {c.reordered} (a set-top box shows a glitch)")
+    # GAP-303: those of a sender's or a receiving link's trouble window are not the router's,
+    # nor (GAP-321) those of a stream that moved between two cards of the receiving PC
+    reordered = c.reordered - min(c.reordered, c.sender_reo + c.link_reo + c.card_reo)
+    if reordered > 0:
+        red.append(f"packets out of order {reordered} (a set-top box shows a glitch)")
     if jitter > JITTER_LIMIT_MS:
         red.append(f"jitter {jitter:.1f} ms > {JITTER_LIMIT_MS:.0f} ms")
     short = (c.full_cell and c.received < MIN_PACKETS) or c.bitrate_avg_bps < MIN_BITRATE_BPS
@@ -97,10 +107,13 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
         purple.append(f"lost {scan_loss} while the receiver scanned for Wi-Fi")
     if receiver_loss > scan_loss:
         purple.append(f"receiver-side drops {receiver_loss - scan_loss}")
-    if c.sender_s > 0 and (c.sender_lost or c.sender_p1 or short
+    if c.card_reo > 0:
+        purple.append(f"packets out of order {c.card_reo} as the stream moved to another "
+                      f"network card of the receiving PC (for {c.card_s} s)")  # fmt: skip
+    if c.sender_s > 0 and (c.sender_lost or c.sender_p1 or c.sender_reo or short
                            or c.jitter_max_ms > JITTER_LIMIT_MS):  # fmt: skip
         purple.append(f"sender trouble for {c.sender_s} s (lost {c.sender_lost}, "
-                      f"P1 {c.sender_p1})")  # fmt: skip
+                      f"P1 {c.sender_p1}{_reo(c.sender_reo)})")  # fmt: skip
     grey = []
     if c.join_failures:  # the router did not send the new channel, unless something else did
         what = f"channel join failed {c.join_failures}x (no packet within 5 s)"
@@ -112,8 +125,9 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
             red.append(what)
     if c.down_s > 0:  # 05 5.3 grey "보고 누락": nothing was measured then, not even loss
         grey.append(f"no data for {c.down_s} s (the receiver's app was started again)")
-    if c.link_s > 0 and (c.link_lost or c.link_p1 or short):
-        grey.append(f"receiver link down for {c.link_s} s (lost {c.link_lost}, P1 {c.link_p1})")
+    if c.link_s > 0 and (c.link_lost or c.link_p1 or c.link_reo or short):
+        grey.append(f"receiver link down for {c.link_s} s (lost {c.link_lost}, "
+                    f"P1 {c.link_p1}{_reo(c.link_reo)})")  # fmt: skip
 
     # Problems explained by the sender or by the receiver itself are not the router's fault.
     if red and purple and network_loss == 0 and _only_loss_or_reception(red):
@@ -134,15 +148,26 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
         yellow.append(f"PC busy for {c.busy_s} s")
     if c.screen_s > 0:
         yellow.append(f"screen locked for {c.screen_s} s")
+    if c.mem_s > 0:
+        yellow.append(f"PC low on memory for {c.mem_s} s")
+    if c.cap_s > 0:
+        yellow.append(f"capture tool running for {c.cap_s} s")
+    if c.card_s > 0:
+        yellow.append(f"the stream came in by another network card for {c.card_s} s")
     if c.host_drops > 0:
         yellow.append(f"receiver-side drops {c.host_drops} without loss")
+    limit, basis = (PDV_WARN_WIFI_MS, "Wi-Fi") if c.wireless else (PDV_WARN_MS, "DVB")
     if c.playback_issue_with_clean_packets:  # 2026-10-10 user (GAP-152): PASS stays
-        yellow.append("playback issue with clean packets (receiver side)")
+        dark = f": not playing for {c.not_playing_s} s" if c.not_playing_s else ""
+        # GAP-323: the player waited for packets that came late (05 4.6.2), or did not; a box
+        # cannot tell, so it does not call it the receiver's own
+        late = c.jitter_max_ms > jitter_warn_ms or (c.pdv_pp_ms or 0.0) > limit
+        yellow.append(f"playback issue, and packets came late{dark}" if late
+                      else f"playback issue with clean packets (receiver side){dark}")  # fmt: skip
     if p1 > 0:  # pass is jitter and loss only (2026-10-09 user, GAP-132): a warning
         yellow.insert(0, f"TR 101 290 P1 errors {p1} without packet loss")
     if c.jitter_max_ms > jitter_warn_ms:
         yellow.insert(0, f"jitter {c.jitter_max_ms:.1f} ms > {jitter_warn_ms:.0f} ms warning")
-    limit, basis = (PDV_WARN_WIFI_MS, "Wi-Fi") if c.wireless else (PDV_WARN_MS, "DVB")
     if c.pdv_pp_ms is not None and c.pdv_pp_ms > limit:
         what = f"delay variation {c.pdv_pp_ms:.1f} ms > {limit:.0f} ms ({basis})"
         if c.sender_s > 0:  # the sender PC itself sent late then: not the router's
@@ -155,6 +180,10 @@ def judge_cell(c: CellInput, jitter_warn_ms: float = DEFAULT_JITTER_WARN_MS) -> 
     if yellow:
         return CellResult(Color.YELLOW, tuple(yellow), 0, 0)
     return CellResult(Color.GREEN, (), 0, 0)
+
+
+def _reo(n: int) -> str:
+    return f", out of order {n}" if n else ""
 
 
 def _only_loss_or_reception(red: list[str]) -> bool:

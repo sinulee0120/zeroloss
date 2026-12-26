@@ -85,6 +85,8 @@
 | `ts_analyzer` | MPEG-TS 검사(TR 101 290, PCR) | IPTV, 2차 스트리밍 |
 | `nic_control` | NIC 조회·임시 IP 설정·원복 | IPTV 송신, throughput, … |
 | `link_monitor` | 링크 속도·이중 방식·끊김, Wi-Fi 채널·대역폭·BSSID·RSSI를 1초마다(Wi-Fi는 `iw event`) | 노드 Core(heartbeat `links`), 모든 모듈 |
+| `arp_guard` | 시험 동안 PC의 각 카드가 자기 주소만 답하게 함(07 6-2). 원래 값을 적어 두고 되돌림, 죽었으면 다음 시작 때 | 노드 Core |
+| `ask_watch` | 공유기가 수신기의 주소를 묻는데 답이 없는지를 이 PC의 유선 카드에서 들음(07 6-3, 보내는 것 없음) | 노드 Core |
 | `tool_locator` | 외부 도구(ffmpeg·ffprobe·tsp·VLC·mpv·adb) 경로와 버전 찾기. 정해진 이름만, 버전 명령은 파일마다 한 번(5 s 제한) | 노드 Core(`/v1/info` `tools`, F17 2단계) |
 | `rtp_header` | RTP 헤더 해석(RFC 3550 5.1) | IPTV 수신, throughput UDP |
 | `unicode_path` | 한글·NFC/NFD 파일 이름 찾기(iptv 1-1-1) | 파일을 받는 모든 모듈 |
@@ -96,6 +98,8 @@
 | `color_judge` | 5분 칸 색·최종 판정 틀(모듈은 규칙표만 제공) | 모든 모듈 |
 | `warmup_gate` | 시작·전환 안정화 판정 틀(조건은 모듈이 제공) | 모든 모듈 |
 | `resource_monitor` | CPU·메모리·디스크 감시·경고 | 모든 구성 요소 |
+| `programs` | 이 PC에서 도는 프로그램 이름, 메모리를 많이 쓰는 것 상위 몇 개(Linux `/proc`, Windows 프로세스 스냅숏) | 노드 Core(09 SYS-001, RCV-013) |
+| `cpu_watch` · `memory_watch` · `capture_watch` | 읽은 값 → "시작·끝" 판단만: CPU 90%가 10초 넘음(SYS-003), 여유 메모리의 1분 중앙값(SYS-001), 캡처 프로그램이 돌고 있음(RCV-013). 알림과 안전 정지는 노드가 함 | 노드 Core |
 | `report_widgets` | 보고서 부품(5분 칸, 시간 그래프, 표, 문제 목록) | 모든 모듈 |
 
 **모듈에 남는 것 = 그 시험만의 것**
@@ -160,11 +164,11 @@
   - F17 4단계 PC 성능(2026-09-26, 선택): `device_checks(plan, light)` → 장비별 점검 단계 목록(가벼운 점검이면 `light=True` — 저장된 결과만). 답에 `warn`(`{code, what, why, fix}`)이 있으면 Controller가 ⚠로 적는다.
   - F17(2026-09-25): `required_tools(plan, device)` → 도구 이름 목록, `disk_need_mb(plan, device)` → 이번 시험에 그 장비가 쓸 디스크(MB), `probe_steps(plan)` → 시험 송출 단계(수신 듣기 → 송신 → 결과).
   - `link_need(plan, device)` → `{"bps": 필요 대역, "label": "WAN"|"LAN"}`: 그 장비의 시험 NIC가 실어야 하는 양(05 1.8). Controller는 이것으로 NET-012(시작 전)·NET-013/014(시험 중)를 판단한다(2026-09-24).
-  - `trouble_of(plan, device, code, data)` → `"sender"` / `"sender_slow"` / `"receiver_link"` / `None`: 이 사건이 어느 문제 구간을 여는지(05 5.3, 2026-09-26). 구간을 닫는 것은 그 코드를 `clears`에 가진 사건. `second_records(plan, device, module_data)` → 수신기별 `(key, 1초 기록)`: Controller가 받은 시각과 함께 보관해 칸을 나눈다. `cell_color(summary, jitter_warn_ms)`는 줄의 `trouble`을 읽는다.
+  - `trouble_of(plan, device, code, data)` → `"sender"` / `"sender_slow"` / `"receiver_link"` / `"busy"` / `"screen"` / `"memory"` / `"capture"` / `None`: 이 사건이 어느 문제 구간을 여는지(05 5.3, 2026-09-26). `trouble_marks` = 그중 **표시만 하는** 구간(`memory`·`capture`, 2026-12-26 20장 GAP-318): 칸에 표시만 남고 손실은 규칙대로, Router Logger 시작도 막지 않는다. 구간을 닫는 것은 그 코드를 `clears`에 가진 사건. `second_records(plan, device, module_data)` → 수신기별 `(key, 1초 기록)`: Controller가 받은 시각과 함께 보관해 칸을 나눈다. `cell_trouble(summary, records, windows, began)` → 줄의 `trouble`(02 6)이나 `None`: `began` = 그 수신기가 측정을 시작한 회차 시각. 복구 때(20장 GAP-302) `records`는 비어 있고, `began`은 `timeline.json`, 없으면 `receiver_began(events, device, ch)`(시작 명령 사건 + 보통 걸리는 5초; 모르면 `None` = 나누지 않음). `cell_color(summary, jitter_warn_ms)`는 줄의 `trouble`을 읽는다.
   - `trouble_targets(plan, device, data)` → 받는 장비 이름 목록 / `None`(2026-11-27, 20장 GAP-193, 선택): 송신 사건의 구간이 누구 것인지. 그 채널(`data.ch`)의 수신기, primed 흐름(`data.slot`)이면 그 수신기만. `None`이면 그 장비(송신 PC 전체 → 모든 수신기, 전처럼). Controller는 구간을 그 수신기마다 따로 두고(열기·늘이기·`clears`로 닫기), 그 수신기의 칸 나누기와 Router Logger 판단에만 씀.
   - `live_row(plan, module_data, memo)` → 장비 줄(`memo`는 Controller가 장비마다 들고 있는 모듈 몫의 빈 dict, 이번 칸의 나쁜 색 유지용)(핵심 표시값, 02 2-1 `row`). 화면은 `row`의 글자·색만 그리고 모듈 필드를 읽지 않는다. 줄 내용·아이콘 규칙은 11-ui 3장(2026-09-24, 20장 GAP-35).
   - 자체 검사(2026-09-27, 선택, 20장 GAP-81): `self_checks()` → `[(suite, name, fn)]` — `zeroloss verify`가 Core 검사와 함께 돌린다. `suite`는 `accuracy`(10장 1.1: 답을 아는 합성 패킷을 실제 분석기에) / `judgement`(05 5.3·5.4 표의 모든 줄). `fn()`은 통과면 짧은 설명을 돌려주고, 틀리면 이유와 함께 예외. 장비·네트워크·외부 도구 없이 몇 초 안에 끝나야 한다.
-  - 원인 분석(2026-09-27, 선택, iptv 2.4, 20장 GAP-85): `analysis(plan, data)` → `{"findings": [...], "missing": [{"rule", "why"}]}` — `data`는 `summaries`(5분 요약), `events`(회차 사건, `run_s`), `seconds`(장비·채널 → 1초 기록, 없으면 `None`), `offsets`(timeline.json). 판정·색을 바꾸지 않는다.
+  - 원인 분석(2026-09-27, 선택, iptv 2.4, 20장 GAP-85): `analysis(plan, data)` → `{"findings": [...], "missing": [{"rule", "why"}], "notes": [...]}`(`notes`는 원인이 아닌 사실, 없어도 됨, 20장 GAP-324) — `data`는 `summaries`(5분 요약), `events`(회차 사건, `run_s`), `seconds`(장비·채널 → 1초 기록, 없으면 `None`), `offsets`(회차 폴더의 `timeline.json`: `{"<장비>|<채널>": 측정 시작 run_s}`, 요약을 쓸 때마다 함께 써서 Controller가 죽은 시험의 복구에도 있음). 판정·색을 바꾸지 않는다.
 - 진입 함수가 돌려주는 객체는 `attach(node)`(경로·heartbeat 값 등록)와 `safe_stop(reason)`(송출·수신·재생·동반 작업을 멈추고 확인)을 갖는다. `safe_stop`은 **노드가 IDLE이어도 불린다** — 노드를 활성으로 만들지 않는 모듈 작업(IPTV 영상 만들기, iptv 1-1-2)도 새 Controller·노드 종료 때 멈추게(2026-09-25, 20장 GAP-50). 나머지 계약 항목(설정 스키마, 사전 점검 단계 …)은 해당 기능을 만들 때 필드를 추가한다.
 - 검사 실패(파일 없음·JSON 오류·필드 누락·`core_api` 범위 밖·진입점 오류)는 **그 모듈만 비활성**으로 두고 이유를 기록한다(1-3 호환 확인).
 
@@ -267,6 +271,23 @@ Stop:   측정 마감 → 재생·가입 해제 → 송출 정지 → [동반 �
   | 노드 업데이트 작업(`systemd-run`)·이어받기 스레드 | L0 `Deployer`(06 11.5) | 작업은 스스로 끝남(두 서비스를 다시 켬), 이어받기는 최종 상태·Deployer 종료(다음 Deployer가 이어받음) |
   | Agent Desktop 연결 스레드·재생기(사용자 세션) | `agent/desktop` `DesktopLink`(03 F20) | 목록에서 빠짐, 노드 3초 무응답·재시작, 다른 Desktop, Quit, 사용자 로그아웃(세션과 함께) |
   | Controller 화면의 대기 점검·설정 읽기 | Controller Desktop `IdleCheck`·`SetupFeed` | 화면 닫기, 시험 시작(쉼) |
+  | 영상 이음새 옆 파일 `.seam`(GAP-281) | IPTV `Preparer` | 맞추기 끝, 끊겼으면 다음 시작이 끝내고 지움 |
+  | 송출 로그 옮기기(`<이름>-log`) | Core `process_runner` | 그 프로그램이 끝나면(파이프 닫힘) |
+  | 시험 중 사용자 타이머 멈춤 스레드 `user-timers`(SYS-005) | `agent/desktop` `TimerWatch` | 노드 IDLE 5분, Quit(되돌리고 끝), 다음 시작의 남은 것 정리 |
+  | 수신 증거 저장·화면 캡처(`iptv-evidence`, `iptv-evidence-write`) | IPTV `evidence` | 수신 정지, 한 건을 쓰면 스스로 끝남 |
+  | Wi-Fi 카드 값 읽기 `iptv-station`, 나가기 확인 `iptv-leave`, 시작 되돌림 `iptv-rollback` | IPTV `ReceiverSession` | 수신 정지, 정한 시간이 지나면 스스로 끝남 |
+  | 멀티캐스트→유니캐스트 확인(`iptv-m2u`, `m2u-1s`) | IPTV `probe`, Core `m2u_check` | 정한 초, 수신 정지(소켓 닫힘) |
+  | 되돌리기(`iptv-scans-back`, `iptv-wifi-back`, `iptv-spare-wifi-back`, 정지를 못 들은 태블릿에 다시 정지 `iptv-tablets-stop`(GAP-300), `reach-release`, `throughput-restore`) | 노드 시작·시험 끝 | 한 번 하고 스스로 끝남 |
+  | 태블릿 1초 기록 가져오기 `iptv-<태블릿>`, 화면 녹화 `iptv-<태블릿>-screen` | IPTV `TabletReceiver` | 그 태블릿 정지(앱에 receiver/stop), 안전 정지, 노드 종료. 녹화는 정한 초가 지나면 스스로 끝남 |
+  | mpv 읽기 `mpv-ipc`, 재생기 감시 `iptv-player`, 멀티캐스트 시험 세기 `iptv-probe` | IPTV `player`·`probe` | 재생기 정지(파이프 닫힘), 정한 초 |
+  | 처리량 시험(`throughput-client`·`-live`·`-admin`·`-wan-card`) | Throughput 모듈 | 목록 정지, 안전 정지, 노드 종료, 한 단계가 끝나면 스스로 끝남 |
+  | Controller 감시(`storage-watch`, `idle-watch`, `awake-watch`, `router-logger`)·결과 웹 `results-web` | Controller `service`·`router_logger`·`web` | 서비스 종료. 한 번의 예외로 끝나지 않음 |
+  | 상시 방송 유지 `broadcast`, 시작 중 살아 있음 알림 `start-beats`, `dut-info`, `auto-channel-*` | `RunController` | 방송 끔·시작 단계 끝·서비스 종료, 한 번 하고 스스로 끝남 |
+  | 도구 찾기 `tools`, 지난 자료 지우기 `clean-fetched`, 주소 충돌 확인 `dhcp-arp` | Core `Node`·`dhcp_server` | 한 번 하고 스스로 끝남 |
+  | 1초 기록 가져오기 `records`, 결과 웹 다시 열기 타이머 | Controller `service` | 한 번 하고 스스로 끝남, 서비스 종료 때 파일 사이에서 멈춤(나머지는 `zeroloss records --run`으로). 서비스가 끝난 뒤에는 웹을 열지 않음 |
+  | HTTP 서버 `api-<포트>`, 프로세스 띄우기 `zl-spawner` | Core `http_server`·`process_runner` | 노드·서비스 종료(열린 연결까지 닫음), `zl-spawner`는 프로그램과 함께(띄운 프로그램은 각자의 멈추는 길로) |
+  | 화면의 상태 읽기 `ui-feed`, 명령 보내기 `ui-commands`·`ui-<이름>` | Controller Desktop `store` | 화면 닫기, 명령은 제한 시간 |
+  | 켜 둔 Router Logger의 기록(그 프로그램의 stop) | Controller `router_logger` | 기록 시간 뒤, **Controller를 닫을 때**(GAP-298; 저장은 그 프로그램이 스스로 함) |
 
 - 멈춤이 끝나지 않으면 버튼은 Stopping…에 머물고 상태창에 어느 작업이 멈추는 중인지 표시(F13). 강제 종료까지 실패하면 FAULT로 가서 사람 할 일(F22) 안내.
 - 장애 정지·Reset All·Shut Down All(F11)·Controller 끊김으로 인한 Agent 안전 정지 때도 **동반 작업까지 모두 멈춘다.** 공유기 쪽에서 켠 것(디버그 로그 등)도 되돌린다.

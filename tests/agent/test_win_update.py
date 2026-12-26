@@ -7,6 +7,7 @@ script itself runs for real against a stand-in setup (G-18: the test tool is che
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from agent.deployer import win_update
 from agent.deployer.errors import DeployError
 from agent.deployer.modules import Layout
 from agent.deployer.node_update import NodeUpdate
@@ -140,3 +142,20 @@ def test_the_job_script_runs_and_writes_the_setups_exit_code(tmp_path: Path) -> 
         time.sleep(0.1)
     assert not la.running("j1") and not la.running("none")
     assert not (tmp_path / "update-j1.exit.tmp").exists()
+
+
+def test_a_task_list_this_pc_cannot_spell_is_still_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GAP-320: "no such task" in the words of a German Windows (code page 850) ended the
+    update with an error nobody catches."""
+    real = subprocess.run
+    says: list[str] = []
+
+    def run(argv: list[str], **k: Any) -> Any:
+        code = f"import sys; sys.stdout.buffer.write({says[0].encode('cp850')!r})"
+        return real([sys.executable, "-c", code], **{**k, "creationflags": 0})
+
+    monkeypatch.setattr(subprocess, "run", run)
+    says[:] = ["INFORMATION: Es werden keine Aufgaben ausgeführt."]
+    assert win_update._desktop_running() is False
+    says[:] = [f"{win_update.DESKTOP_EXE}  4711 Console  1  für"]
+    assert win_update._desktop_running() is True

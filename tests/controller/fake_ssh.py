@@ -36,6 +36,7 @@ class FakeLinuxPC:
         self.auto_login_user: str | None = None
         self.commands: list[str] = []
         self.stdin_seen: list[str] = []
+        self.asked_from: list[str] = []  # the address of each connection
         self.key = asyncssh.generate_private_key("ssh-ed25519")
         self.port = 0
         self._loop = asyncio.new_event_loop()
@@ -49,6 +50,9 @@ class FakeLinuxPC:
         pc = self
 
         class Server(asyncssh.SSHServer):
+            def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
+                pc.asked_from.append(str(conn.get_extra_info("peername")[0]))
+
             def begin_auth(self, username: str) -> bool:
                 return True
 

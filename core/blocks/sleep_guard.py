@@ -39,7 +39,7 @@ SLEEP_TARGETS = ("sleep.target", "suspend.target", "hibernate.target", "hybrid-s
 def sleep_masked(unit: str) -> bool:
     try:
         done = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True,
-                              timeout=PROBE_TIMEOUT_S, check=False)  # fmt: skip
+                              errors="replace", timeout=PROBE_TIMEOUT_S, check=False)  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return False
     return done.stdout.strip() == "masked"
@@ -82,7 +82,8 @@ class SleepGuard:
             return "unavailable", "systemd-inhibit is not installed"
         try:
             done = subprocess.run(inhibit_argv(self.binary, ["true"]), capture_output=True,
-                                  text=True, timeout=PROBE_TIMEOUT_S, check=False)  # fmt: skip
+                                  text=True, errors="replace", timeout=PROBE_TIMEOUT_S,
+                                  check=False)  # fmt: skip
         except (OSError, subprocess.SubprocessError) as e:
             return "unavailable", f"systemd-inhibit failed: {e}"
         if done.returncode == 0:

@@ -163,7 +163,8 @@ def _handle_types(k32: Any) -> None:
 def _desktop_running() -> bool:
     try:
         done = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {DESKTOP_EXE}", "/NH"],
-                              capture_output=True, text=True, timeout=15, check=False,
+                              capture_output=True, text=True,
+                              errors="replace", timeout=15, check=False,
                               creationflags=CREATE_NO_WINDOW)  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
         return False

@@ -160,3 +160,22 @@ def test_controller_reads_files_as_utf8() -> None:
                     continue
                 bad.append(f"{f.relative_to(ROOT)}:{n}: {line.strip()}")
     assert bad == [], bad
+
+
+def test_what_a_program_says_is_never_read_with_a_strict_rule() -> None:
+    """GAP-320: one byte outside the code page of this PC (a German "ü" from ping or
+    tasklist, a Korean file name from ffmpeg) made the whole read fail with an error nobody
+    catches. Every program whose output is read as text says ``errors=``."""
+    import ast
+
+    bad, seen = [], 0
+    for d in ("agent", "controller", "core", "modules", "tools"):
+        for f in sorted((ROOT / d).rglob("*.py")):
+            for c in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+                if isinstance(c, ast.Call) and "subprocess" in ast.unparse(c.func):
+                    said = {k.arg for k in c.keywords}
+                    if said & {"text", "encoding", "universal_newlines"}:
+                        seen += 1
+                        if "errors" not in said:
+                            bad.append(f"{f.relative_to(ROOT)}:{c.lineno}")
+    assert bad == [] and seen > 20, bad

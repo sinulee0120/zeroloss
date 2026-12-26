@@ -22,6 +22,7 @@ from agent.deployer import auto_login
 from agent.deployer.manifest import Item, Manifest, utc_now
 from agent.deployer.media_import import MediaImport
 from agent.deployer.modules import Agent, Layout, ModuleStore
+from agent.deployer.update_hold import UpdateHold
 
 ACCOUNT = "zeroloss"
 GPU_GROUPS = ("render", "video")  # the decode check uses the GPU (VA-API)
@@ -120,7 +121,9 @@ class System:
     """The real system (root on Linux). Every command has a time limit (12 4-3)."""
 
     def run(self, argv: list[str]) -> tuple[int, str]:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        done = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=60, check=False
+        )
         return done.returncode, (done.stdout + done.stderr).strip()
 
     def user_exists(self, name: str) -> bool:
@@ -266,7 +269,17 @@ def node_remove(paths: NodePaths, system: System, stop_only: bool = False) -> di
     system.run(["pkill", "-f", "/opt/zeroloss/desktop/zeroloss-agent-desktop"])
     left += _remove_desktop_folders(paths)
     shutil.rmtree(paths.deployer / "packages", ignore_errors=True)  # 06 11.5: not user data
-    paths.at("/etc/apt/apt.conf.d/99zeroloss-test-hold").unlink(missing_ok=True)  # SYS-005
+    # SYS-005: apt, snaps and daily jobs a test held (the last two were not: GAP-302). A
+    # marker file says what is held, so without one nothing is run here
+    apt = paths.at("/etc/apt/apt.conf.d")
+    hold = UpdateHold(apt, paths.deployer, system.run, snap=True, timers=True)
+    try:
+        hold.clear_leftover()
+        why = hold.error
+    except Exception as e:  # report and go on, as above
+        why = repr(e)
+    if why:
+        left.append(f"held updates and daily jobs: {why}")
     (paths.deployer / "update.json").unlink(missing_ok=True)
     m = Manifest.load(paths.manifest)
     rest = []

@@ -93,6 +93,15 @@ def test_flush_twice_is_empty() -> None:
     assert s.flush() == []
 
 
+def test_a_rule_can_work_its_value_out_of_the_second() -> None:
+    """GAP-305: a state that a second names ("none") is counted in seconds."""
+    s = Summarizer({"n": (lambda r: r.get("pb") and int(r["pb"] == "none"), Agg.SUM)}, 10, "ch")
+    states = [None, "ok", "none", "none"]
+    v = run(s, [{"e": i, "ch": 1, "pb": pb} for i, pb in enumerate(states)])[0]["values"]
+    assert v == {"n": 2}
+    assert run(s, [{"e": 20, "ch": 1}])[0]["values"] == {"n": None}  # never measured
+
+
 @settings(max_examples=150, deadline=None)
 @given(
     steps=st.lists(

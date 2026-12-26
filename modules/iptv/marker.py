@@ -30,6 +30,13 @@ def cell_px(height: int) -> int:
     return 2 * round(height / 144)
 
 
+# GAP-297: a picture that begins after its sound is there from the file's start (its first
+# one, held). Counted from its own first picture, the frame numbers were off by that much
+# and the whole movie was refused after hours of making
+FROM_THE_START = "fps=30:start_time=0"
+FROM_ITS_FIRST = "fps=30"  # before; the same for a picture that begins at 0
+
+
 def filter_graph(width: int, height: int, ch: int, title: str) -> str:
     """ffmpeg -filter_complex: [0:v] -> 30 fps, size, channel title, frame digits and the
     marker row -> [v]. ``geq`` computes each cell from the frame number N."""
@@ -45,7 +52,7 @@ def filter_graph(width: int, height: int, ch: int, title: str) -> str:
         f"if(eq({i},{CELLS - 2}),0,1)))))"
     )
     return (
-        f"[0:v]fps=30,scale={width}:{height},"
+        f"[0:v]{FROM_THE_START},scale={width}:{height},"
         f"drawtext=text='{title}':fontsize={height // 15}:fontcolor=white"
         ":box=1:boxcolor=black@0.6:x=40:y=40,"
         f"drawtext=text='%{{frame_num}}':fontsize={2 * c}:fontcolor=white"

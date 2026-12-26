@@ -8,6 +8,7 @@ closes receivers first, then senders (stop order, 05 2.1-2 rule 5).
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
@@ -55,6 +56,8 @@ PREFIX = "/v1/modules/iptv"
 # a finished made file and its description (prepare.generated_path), nothing else
 MADE_NAME = re.compile(r"^ch\d{1,2}_(?:SD|HD|UHD)_\d{1,3}M(?:_f[0-9a-f]+)?\.(?:ts|json)$")
 ACTIVE = (State.STARTING, State.RUNNING, State.FAULT)
+# GAP-290: a faulted tablet has its app still receiving, its scans paused, its Wi-Fi held
+TABLET_ACTIVE = ("RUNNING", "FAULT")
 
 
 def _need(params: dict[str, Any], name: str, kind: type) -> Any:
@@ -127,6 +130,8 @@ class IptvModule:
                              daemon=True).start()  # fmt: skip
             threading.Thread(target=tablets.release_wifi, name="iptv-wifi-back",
                              daemon=True).start()  # TAB-019 as well  # fmt: skip
+            threading.Thread(target=tablets.stop_left_receiving, name="iptv-tablets-stop",
+                             daemon=True).start()  # one still receiving (GAP-300)  # fmt: skip
 
     def safe_stop(self, reason: str) -> None:
         # a video being made stops too (iptv 1-1-2) — except when only the Controller came
@@ -147,7 +152,7 @@ class IptvModule:
             failed: Exception | None = None
             for t in self.tablet_rx.values():  # tablets are receivers too: first
                 try:
-                    if t.state == "RUNNING":
+                    if t.state in TABLET_ACTIVE:
                         t.stop()
                 except Exception as e:
                     failed = failed or e
@@ -169,7 +174,8 @@ class IptvModule:
 
     def restore_settings(self) -> list[dict[str, Any]]:
         """Reset All (node /v1/reset): what the tablets had paused for a test is put
-        back (TAB-018), also after a crash left it so."""
+        back (TAB-018), also after a crash left it so, and one that did not hear the stop
+        is told again (GAP-300)."""
         back = [
             {"what": f"Wi-Fi {nic}", "ok": v == "on", "detail": "back on" if v == "on" else v}
             for nic, v in self._spare_back().items()
@@ -177,7 +183,8 @@ class IptvModule:
         tablets = getattr(self.node, "tablets", None)
         if tablets is None:
             return back  # GAP-253
-        return [*back, *tablets.resume_timer_scans(), *tablets.release_wifi()]  # TAB-018/019
+        return [*back, *tablets.stop_left_receiving(), *tablets.resume_timer_scans(),
+                *tablets.release_wifi()]  # TAB-018/019  # fmt: skip
 
     def clean_check(self) -> list[str]:
         """F11 Reset All (02 4 ``/v1/reset``): what is still running after the stop."""
@@ -227,11 +234,7 @@ class IptvModule:
             if isinstance(keep, list):  # GAP-253: before the first packet goes out
                 self._spare_off([str(k) for k in keep])
             self._node_starting()
-            try:
-                session.start()  # primed: returns at once, sends when the prime comes
-            except ZlError:
-                self._node_settle()
-                raise
+            self._begin(session)  # primed: returns at once, sends when the prime comes
             self.senders[key] = session
             self._node_settle()
             return session.status() | {"ssrc": session.ssrc}
@@ -456,11 +459,9 @@ class IptvModule:
             sender_ip = (cfg.prime or {}).get("sender_ip")
             if sender_ip and cfg.interface_ip not in ("", "0.0.0.0"):
                 self.node.reach_sender(str(sender_ip), cfg.interface_ip)  # GAP-158
-            try:
-                session.start()  # returns after join; warm-up continues on its thread
-            except ZlError:
-                self._node_settle()
-                raise
+                self.node.own_card_only(cfg.interface_ip)  # GAP-321
+                self.node.hear_the_router_ask(cfg.interface_ip, cfg.device)  # GAP-322
+            self._begin(session)  # returns after join; warm-up continues on its thread
             self.receivers[cfg.ch] = session
             self._node_settle()
             return {"ch": cfg.ch, "state": session.flow.state.value}
@@ -494,11 +495,12 @@ class IptvModule:
             cell_s=int(p.get("cell_s", 300)),
             play=p.get("play", True) is not False,
             buffer_ms=buffer_ms,
+            warmup_max_s=float(p.get("warmup_max_s", START_MAX_S)),
             prime=_tablet_prime(p.get("prime")),
         )
         with self._lock:
             old = self.tablet_rx.get(cfg.device)
-            if old is not None and old.state == "RUNNING":
+            if old is not None and old.state in TABLET_ACTIVE:  # FAULT: stop it first
                 raise ZlError("RUN-012", f"{cfg.device} is already receiving")
             held = self._join_wifi(cfg.device, cfg.serial, p.get("bands"))
             ffmpeg = self.node.tools.path("ffmpeg")  # the PCs' evidence picture (F23)
@@ -507,12 +509,10 @@ class IptvModule:
             t = TabletReceiver(cfg, self._run_dir(req), self.node.bus, self.node.tablets,
                                held=held, render=render)  # fmt: skip
             self._node_starting()
-            try:
-                t.start()
-            except ZlError:
-                self._node_settle()
-                raise
+            self._begin(t)
             self.tablet_rx[cfg.device] = t
+            if cfg.prime:  # GAP-322: the router has to find it to send to it
+                self.node.hear_the_router_ask(self.node.tablets.address(cfg.serial), cfg.device)
             self._node_settle()
             return {"device": cfg.device, "ch": cfg.ch, "state": t.state}
 
@@ -607,7 +607,7 @@ class IptvModule:
         with self._lock:
             t = self.tablet_rx.pop(device, None)
             try:
-                if t is not None and t.state == "RUNNING":
+                if t is not None and t.state in TABLET_ACTIVE:
                     t.stop()
             finally:  # a failed stop still keeps what it measured and settles the PC
                 if t is not None:
@@ -848,6 +848,20 @@ class IptvModule:
                 threading.Thread(target=clean, name="clean-fetched", daemon=True).start()
             self.node.flow.move(State.STARTING, reason="iptv session starting")
 
+    def _begin(self, session: SenderSession | PrimedSender | ReceiverSession | TabletReceiver
+               ) -> None:  # fmt: skip
+        """Start it. Whatever fails, nothing of it goes on: an error that was not its own (a
+        full disk half way) left the channel joined, or the pacer and this PC "starting",
+        with no session that a stop could come to (GAP-298)."""
+        try:
+            session.start()
+        except Exception:
+            if not isinstance(session, TabletReceiver) and session.flow.state in ACTIVE:
+                with contextlib.suppress(Exception):  # the first error is the one to say
+                    session.stop()
+            self._node_settle()
+            raise
+
     def _node_settle(self) -> None:
         """Node state follows the sessions: any running -> RUNNING, none -> IDLE."""
         sessions: list[SenderSession | PrimedSender | ReceiverSession] = [
@@ -855,7 +869,7 @@ class IptvModule:
             *self.receivers.values(),
         ]
         running = any(s.flow.state in ACTIVE for s in sessions) or any(
-            t.state == "RUNNING" for t in self.tablet_rx.values()
+            t.state in TABLET_ACTIVE for t in self.tablet_rx.values()
         )
         flow = self.node.flow
         if running and flow.state is State.STARTING:

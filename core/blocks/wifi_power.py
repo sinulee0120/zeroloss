@@ -25,7 +25,9 @@ _held: dict[str, int] = {}  # card -> users while it is held off by us
 
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S)
+        p = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=TIMEOUT_S
+        )
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, str(e)
     return p.returncode, (p.stdout + p.stderr).strip()

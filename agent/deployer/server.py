@@ -23,8 +23,8 @@ import threading
 import time
 import uuid
 import zipfile
-from collections import OrderedDict
-from collections.abc import Iterator
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -113,6 +113,8 @@ class Deployer:
         self.start_grace_s = start_grace_s
         self.restarts = 0
         self._seen: dict[str, Any] | None = None
+        self._side_errors: dict[str, str] = {}
+        self._unsaid: deque[dict[str, Any]] = deque(maxlen=20)  # for the node (GAP-302)
         self._op = threading.Lock()
         self._done: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._done_lock = threading.Lock()
@@ -168,9 +170,23 @@ class Deployer:
 
     def log(self, level: str, text: str) -> None:
         path = self.layout.deployer / "deployer.log"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(f"{utc_now()} {level} {text}\n")
+        with contextlib.suppress(OSError):  # a full disk loses the line, not the work (GAP-284)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(f"{utc_now()} {level} {text}\n")
+
+    def say(self, code: str, level: str, text: str, clears: list[str] | None = None) -> None:
+        """A line of the log that the user must see too (CLAUDE.md "모든 예외는 사용자에게
+        보여준다", GAP-302): the node takes it to Problems. A node that does not answer now
+        gets it with a later watch round, the newest ones only."""
+        self.log(level, f"{code} {text}")
+        self._unsaid.append({"who": "Deployer", "code": code, "level": level, "text": text,
+                             "clears": clears or []})  # fmt: skip
+        self._tell_node()
+
+    def _tell_node(self) -> None:
+        while self._unsaid and self.agent.tell(self._unsaid[0]):
+            self._unsaid.popleft()
 
     # ---------------------------------------------------------------- watch (SYS-009)
 
@@ -185,10 +201,14 @@ class Deployer:
         while not self._halt.wait(self.poll_s):
             if self._op.locked() or self.node_stopped or self.updates.open:  # our own
                 last_ok = time.monotonic()  # restarts, stopped on purpose, an update
+                if self.node_stopped:  # no test can run: what one held comes back (GAP-302)
+                    self._side_job(self._hold_updates)
                 continue
             self._seen = self.agent.health(timeout_s=min(2.0, self.poll_s * 2))
-            self._hold_updates()
-            self._import_media()
+            for job in (self._hold_updates, self._import_media):
+                self._side_job(job)
+            if self._seen is not None:
+                self._tell_node()  # what a silent node was not told
             now = time.monotonic()
             limit = self.watch_s if answered else max(self.watch_s, self.start_grace_s)
             if self._seen is not None:
@@ -197,7 +217,9 @@ class Deployer:
                 self.restarts += 1
                 why = f"not answering for {self.watch_s:g} s"
                 note = {"utc": utc_now(), "reason": why, "restarts": self.restarts}
-                (self.layout.data_dir / RESTART_NOTE).write_text(json.dumps(note), encoding="utf-8")
+                with contextlib.suppress(OSError):  # a full disk: the restart still comes
+                    (self.layout.data_dir / RESTART_NOTE).write_text(
+                        json.dumps(note), encoding="utf-8")  # fmt: skip
                 self.log("warn", f"ZL-SYS-009 node {why}; restarting ({self.restarts})")
                 try:
                     self.agent.service.restart()
@@ -206,14 +228,31 @@ class Deployer:
                 last_ok = time.monotonic()  # the new node starts: the start grace again
                 answered = False
 
+    def _side_job(self, job: Callable[[], None]) -> None:
+        """GAP-284: an error here (a full disk) ended the watch thread, and a hung node was
+        never restarted again. Said once per text, tried again next round."""
+        try:
+            job()
+            if self._side_errors.pop(job.__name__, None) and not self._side_errors:
+                self.say("ZL-INFO", "info", "The Deployer's side jobs work again",
+                         clears=["ZL-SYS-008"])  # fmt: skip
+        except Exception as e:
+            text = f"{job.__name__.strip('_').replace('_', ' ')} failed: {e!r}"
+            if self._side_errors.get(job.__name__) != text:
+                self._side_errors[job.__name__] = text
+                self.say("ZL-SYS-008", "error", text)
+
     def _hold_updates(self) -> None:
         """SYS-005: automatic updates off while the node is in a test; logged on change."""
         h = self.update_hold
         was = (h.updates_held, h.timers_held, h.error)
-        h.seen((self._seen or {}).get("state") if self._seen else None)
+        h.seen("IDLE" if self.node_stopped else (self._seen or {}).get("state"))
         now = (h.updates_held, h.timers_held, h.error)
         if h.error and h.error != was[2]:
-            self.log("warn", f"ZL-SYS-005 {h.error}")
+            self.say("ZL-SYS-005", "warn", h.error)
+        elif was[2] and not h.error:
+            self.say("ZL-INFO", "info", "Automatic updates and daily jobs are held and given "
+                     "back as they should", clears=["ZL-SYS-005"])  # fmt: skip
         parts = ("automatic updates", "daily jobs")  # each comes back on its own (GAP-275)
         held = [n for n, a, b in zip(parts, was[:2], now[:2], strict=True) if b and not a]
         back = [n for n, a, b in zip(parts, was[:2], now[:2], strict=True) if a and not b]
@@ -433,7 +472,9 @@ class Deployer:
             argv = ["apt-get", "install", "-y", "-q", "--no-install-recommends",
                     "-o", "DPkg::Lock::Timeout=600", *(str(d) for d in sorted(debs))]  # fmt: skip
             env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=env)
+            done = subprocess.run(
+                argv, capture_output=True, text=True, errors="replace", timeout=900, env=env
+            )
             tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
             if done.returncode != 0:
                 raise DeployError("INS-013", f"Installing {pkg.id} failed", " | ".join(tail))

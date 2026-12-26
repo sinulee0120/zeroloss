@@ -19,14 +19,12 @@ from controller.trust import line as trust_line
 from controller.trust import measurement_trust
 from controller.ui.store import Status
 from controller.ui.texts import TEXT
-from controller.words import TEST_LABELS
+from controller.words import TEST_LABELS, WEAK_RSSI_DBM
 from controller.words import hms as hms  # the screens' names
 from controller.words import reason_text as reason_text
 from core.ui_schema.design import ICONS
 
 STALE_S = 3.0  # 11-ui 1.5
-# Weak Wi-Fi signal: the -70 dBm of cause rule R-04 (docs/modules/iptv.md 2), used as is
-WEAK_RSSI_DBM = -70
 MINUS = chr(0x2212)  # a real minus sign, as in the spec examples
 
 
@@ -103,21 +101,7 @@ def _wifi_parts(
             out.append(Part(TEXT["rssi_none"], tooltip=TEXT["rssi_none_tip"]))
         mine = [c for c in changes if c.get("nic") == x.get("nic")]
         if mine:
-            first, last = mine[0]["from"], mine[-1]["to"]
-            text = TEXT["wifi_changed"].format(
-                c0=first.get("channel"),
-                c1=last.get("channel"),
-                w0=first.get("width_mhz") or "?",
-                w1=last.get("width_mhz") or "?",
-                t=_clock(str(mine[-1].get("ts_utc", ""))),
-            )
-            history = "\n".join(
-                f"{_clock(str(c.get('ts_utc', '')))}  Wi-Fi {c['from'].get('channel')} → "
-                f"{c['to'].get('channel')}, {c['from'].get('width_mhz') or '?'} → "
-                f"{c['to'].get('width_mhz') or '?'} MHz, {c['to'].get('band')}"
-                for c in mine
-            )
-            out.append(Part(text, warn="yellow", tooltip=history))
+            out.append(_moved_part(mine))
         elif wifi.get("channel") is not None:
             w = wifi.get("width_mhz")
             mbps = max(float(wifi.get("tx_mbps") or 0), float(wifi.get("rx_mbps") or 0))
@@ -130,6 +114,25 @@ def _wifi_parts(
                 key = "wifi" if w is not None else "wifi_no_width"
                 out.append(Part(TEXT[key].format(ch=wifi.get("channel"), w=w)))
     return out
+
+
+def _moved_part(changes: list[dict[str, Any]]) -> Part:
+    """11-ui 3: a Wi-Fi change stays on the row to the end of the test, all in the tooltip."""
+    first, last = changes[0]["from"], changes[-1]["to"]
+    text = TEXT["wifi_changed"].format(
+        c0=first.get("channel"),
+        c1=last.get("channel"),
+        w0=first.get("width_mhz") or "?",
+        w1=last.get("width_mhz") or "?",
+        t=_clock(str(changes[-1].get("ts_utc", ""))),
+    )
+    history = "\n".join(
+        f"{_clock(str(c.get('ts_utc', '')))}  Wi-Fi {c['from'].get('channel')} → "
+        f"{c['to'].get('channel')}, {c['from'].get('width_mhz') or '?'} → "
+        f"{c['to'].get('width_mhz') or '?'} MHz, {c['to'].get('band')}"
+        for c in changes
+    )
+    return Part(text, warn="yellow", tooltip=history)
 
 
 # the most 1~2 streams carry at each width (802.11ax, 0.8 us guard), Mbps
@@ -306,7 +309,10 @@ def _device_rows(status: Status) -> list[RowView]:
         links = [x for x in dev.get("links") or [] if isinstance(x, dict)]
         link_parts, link_tip = _link(list(dev.get("link_checks") or []))
         test_ip = dev.get("test_ip") if isinstance(dev.get("test_ip"), str) else None
-        extra = _wifi_parts(links, list(dev.get("wifi_changes") or []), test_ip) + link_parts
+        moves = list(dev.get("wifi_changes") or [])
+        extra = _wifi_parts(links, moves, test_ip) + link_parts
+        if moves and dev.get("via"):  # a tablet: it has no cards here, its row says the rest
+            extra = [_moved_part(moves), *extra]
         card = card_text(links, test_ip)
         if card:  # which card the test goes over, wired or Wi-Fi, always (GAP-127)
             extra = [Part(card, tooltip=TEXT["card_tip"]), *extra]
@@ -454,8 +460,9 @@ def verdict_color(verdict: str) -> str:
     return {"PASS": "green", "FAIL": "red"}.get(verdict, "purple")
 
 
-def result_view(result: dict[str, Any], reports_dir: str) -> ResultView:
-    """The result popup (03 F15): verdict and why, how long it ran, red boxes, where."""
+def result_view(result: dict[str, Any], reports_dir: str, owed: bool = False) -> ResultView:
+    """The result popup (03 F15): verdict and why, how long it ran, red boxes, where.
+    ``owed``: its report could not be made yet (09 CTL-007)."""
     verdict = str(result.get("verdict", "INCOMPLETE"))
     why = reason_text(result.get("verdict_reason"))
     color = verdict_color(verdict)
@@ -468,6 +475,8 @@ def result_view(result: dict[str, Any], reports_dir: str) -> ResultView:
         planned=hms(float(result.get("planned_s") or 0)),
         red=red_text,
     )
+    if owed:
+        body += "\n\n" + TEXT["report_owed"].format(run_id=result.get("run_id"))
     folder = str(Path(reports_dir) / str(result.get("run_id", "")))  # same PC as the service
     title = TEXT["finished_title"].format(verdict=verdict, why=why) if why else verdict
     return ResultView(title, color, body, str(Path(folder) / "report.html"), folder)
@@ -638,19 +647,25 @@ def fault_view(status: Status) -> FaultView | None:
     fault: dict[str, Any] = raw if isinstance(raw, dict) else {}
     last_ok = _utc_short(fault.get("last_ok_utc"))
     reason = str(fault.get("reason") or "unknown")
-    if fault.get("device"):
+    title, run_id = TEXT["fault_title"], fault.get("run_id")
+    kept = run.get("result")
+    result: dict[str, Any] = kept if isinstance(kept, dict) else {}
+    if not run_id:  # no test stopped: a Reset All between tests is not complete (GAP-293)
+        title, data = TEXT["fault_title_reset"], ""
+        what = f"{reason}." if fault else TEXT["fault_what_reset"]
+    elif fault.get("device"):
         why = reason.split(":", 1)[1].strip() if ":" in reason else reason
         what = TEXT["fault_what"].format(device=fault["device"], reason=why, last_ok=last_ok)
     else:
         what = TEXT["fault_what_other"].format(reason=reason)
-    result = run.get("result") if isinstance(run.get("result"), dict) else None
-    data = (
-        TEXT["fault_data"].format(
-            run_id=result.get("run_id"), verdict=result.get("verdict"), last_ok=last_ok
+    if run_id in (run.get("unreported") or []):
+        data = TEXT["report_owed"].format(run_id=run_id)
+    elif run_id and result.get("run_id") == run_id:  # never the test before's
+        data = TEXT["fault_data"].format(
+            run_id=run_id, verdict=result.get("verdict"), last_ok=last_ok
         )
-        if result
-        else TEXT["fault_no_report"]
-    )
+    elif run_id:
+        data = TEXT["fault_no_report"]
     reset = run.get("reset") if isinstance(run.get("reset"), dict) else None
     rows: list[FaultDevice] = []
     if reset and reset.get("devices"):
@@ -670,7 +685,7 @@ def fault_view(status: Status) -> FaultView | None:
                 name, TEXT["fault_state_silent" if silent else "fault_state_stopped"],
                 "red" if silent else "grey",
             ))  # fmt: skip
-    return FaultView(TEXT["fault_title"], what, data, tuple(rows))
+    return FaultView(title, what, data, tuple(rows))
 
 
 CHECK_MARKS = {"ok": "✔", "warn": "⚠", "failed": "✖", "running": "⏳", "waiting": "⏸",

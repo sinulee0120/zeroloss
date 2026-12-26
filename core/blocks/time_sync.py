@@ -40,7 +40,8 @@ Run = Callable[[list[str]], tuple[int, str]]
 
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
+        done = subprocess.run(argv, capture_output=True, text=True,
+                              errors="replace", timeout=TIMEOUT_S,
                               check=False)  # fmt: skip
     except (OSError, subprocess.SubprocessError) as e:
         return 1, str(e)
@@ -85,8 +86,10 @@ class TimeSyncGuard:
             # written down before it is turned off (2026-12-12, GAP-257: the T460's NTP was
             # found off with no record, so nothing would ever turn it on): a stop in between
             # leaves a record of a change not made, which release() simply makes again
-            try:
-                self.custody.write_text(json.dumps({"turned_off": True}), encoding="utf-8")
+            try:  # whole or not there (GAP-298): an empty one said "held" with the sync on
+                tmp = self.custody.with_name(self.custody.name + ".tmp")
+                tmp.write_text(json.dumps({"turned_off": True}), encoding="utf-8")
+                tmp.replace(self.custody)
             except OSError as e:
                 self._state, self._why = "not held", f"cannot keep the record: {e}"
                 return self._why

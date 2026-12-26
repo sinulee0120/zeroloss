@@ -196,6 +196,81 @@ def test_files_at_most_once_a_minute(tmp_path: Path) -> None:
     assert "less than 60 s ago" in infos[-1]["kept_less"]
 
 
+def _infos(r: Rig, recs: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    paths = [p for p in (r.second(rec) for rec in recs) if p]
+    return [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+
+
+def test_only_packets_out_of_order_is_told_from_a_loss() -> None:
+    assert ev.only_reordered(ev.trouble({"reo": 3, "lost": 0}))
+    assert not ev.only_reordered(ev.trouble({"reo": 3, "lost": 1}))
+    assert not ev.only_reordered(ev.trouble({"cc": 1})) and not ev.only_reordered([])
+
+
+def test_a_loss_after_packets_out_of_order_keeps_its_clip(tmp_path: Path) -> None:
+    """GAP-296: a second only out of order took the minute's one clip: the loss 20 s later
+    had no packets and no picture."""
+    r = Rig(tmp_path)
+    got = _infos(r, [{"reo": 3}, *[None] * 19, {"lost": 40}, *[None] * 6, {"reo": 1}, *[None] * 6])
+    assert [(i["why"], bool(i["pcap"]), bool(i["picture"])) for i in got] == [
+        (["reordered 3"], True, True),
+        (["lost 40"], True, True),
+        (["reordered 1"], False, False),  # it waits its minute, whoever had the last clip
+    ]
+    assert got[2]["reading"] is None and "less than 60 s ago" in got[2]["kept_less"]
+
+
+def test_a_loss_inside_that_window_makes_the_event_the_losss(tmp_path: Path) -> None:
+    """The loss is counted a second after its packets came out of order: one event, timed at
+    the loss, with 10 s before and 5 s after it."""
+    r = Rig(tmp_path)
+    (info,) = _infos(r, [*[None] * 20, {"reo": 3}, None, {"lost": 40}, *[None] * 6])
+    assert info["e"] == 23 and info["why"] == ["reordered 3 (2 s before)", "lost 40"]
+    assert info["pcap"] and info["picture"] and 159 <= info["packets"] <= 161
+    ((_, at),) = r.drawn
+    assert 10.0 <= at <= 10.2
+
+
+def test_packets_out_of_order_never_use_up_the_losses_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ev, "MIN_GAP_S", 0.0)
+    r = Rig(tmp_path)
+    got = _infos(r, [{"reo": 1}, *[None] * 6] * (ev.PER_HOUR + 2) + [{"lost": 1}, *[None] * 6])
+    assert [bool(i["pcap"]) for i in got] == [True] * ev.PER_HOUR + [False] * 2 + [True]
+    r.e._hour, r.e._order_bytes = [], ev.PCAP_BUDGET_MB << 19  # half of the room is the losses'
+    order, loss = _infos(r, [{"reo": 1}, *[None] * 6, {"lost": 1}, *[None] * 6])
+    assert order["pcap"] is None and "pcaps reached" in order["kept_less"] and loss["pcap"]
+
+
+def test_a_losss_picture_waits_for_one_only_out_of_order(tmp_path: Path) -> None:
+    import threading
+
+    r = Rig(tmp_path)
+    go, drawn = threading.Event(), list[str]()
+
+    def slow(ts: Path, jpg: Path, at: float) -> None:
+        assert go.wait(10)
+        drawn.append(jpg.name)
+        jpg.write_bytes(b"jpg")
+
+    r.e._render = slow
+    paths = []
+    for rec in [{"reo": 1}, *[None] * 6, {"lost": 1}, *[None] * 6]:
+        r.t += NS
+        r.sec += 1
+        r.e.feed(rtp(r.sec), r.t)
+        paths.append(r.e.on_second({"e": r.sec, **(rec or {})}, r.t))
+        for t in r.e.drawing:
+            if t.name == "iptv-evidence-write":
+                t.join(5)
+    go.set()
+    for t in r.e.drawing:
+        t.join(5)
+    assert drawn == ["R1_ev_e000001_ch1.jpg", "R1_ev_e000008_ch1.jpg"]
+    assert json.loads(next(p for p in reversed(paths) if p).read_text())["kept_less"] is None
+
+
 def test_a_primed_clip_says_the_unicast_it_was() -> None:
     """2026-11-27: a primed run's clips said UDP 5004 -> 239.1.1.1:5004 from 0.0.0.0, a
     multicast that never was; the stream came from the sender's port P to this PC's R."""

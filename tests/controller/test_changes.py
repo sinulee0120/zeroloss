@@ -68,6 +68,24 @@ def test_nothing_changed_and_first_run(tmp_path: Path) -> None:
     assert changes_since_previous(me, s, p, c) == {"run_id": "R20261127-100000", "items": []}
 
 
+def test_another_access_point_and_more_moves_are_changes() -> None:
+    """03 F24 "무선" (GAP-306): the access point at the start and how often the Wi-Fi moved
+    during the test; a run that does not know its access point (an older build) is no change."""
+
+    def on(ap: str | None, moves: int) -> tuple[Any, Any, Any]:
+        s, p, c = run()
+        c["tab"][0]["wifi"] |= {"bssid": ap, "channel_changes": moves, "bssid_changes": 0}
+        return s, p, c
+
+    a, b = "02:00:5e:00:00:01", "02:00:5e:00:00:02"
+    (ap, moved) = compare(on(a, 0), on(b, 2))
+    assert (ap["name"], ap["before"], ap["after"], ap["worse"]) == (
+        "tab access point", a, b, False)  # fmt: skip
+    assert (moved["name"], moved["before"], moved["after"]) == ("tab Wi-Fi moves", 0, 2)
+    assert moved["worse"] and not compare(on(b, 2), on(b, 0))[0]["worse"]
+    assert compare(run(), on(a, 0)) == []
+
+
 def test_a_missing_width_or_a_small_rssi_change_is_not_a_change() -> None:
     assert compare(run(width=80), run(width=None)) == []  # the width read comes later
     assert compare(run(rssi=-40), run(rssi=-44)) == []  # the air, not a change

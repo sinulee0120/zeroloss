@@ -6,13 +6,15 @@ office or home Wi-Fi and the test router's LAN), the sender PC on the router WAN
 Controller sat in FAULT "Cannot reach probook-sender" while the cable was fine.
 Windows sends from the NIC that owns the source address (strong host model), so a
 connection bound to the test NIC's address goes out through that NIC's gateway. No route
-to add, no administrator. On Linux the Controller adds the route itself (wan_route.py)
+to add, no administrator. Whatever else this program opens to such a PC (SSH, ping) is
+bound the same way (GAP-319). On Linux the Controller adds the route itself (wan_route.py)
 and Linux sends by route, not by source address, so nothing here runs there.
 
 Only after a connection fails: every local address is tried at once (1 s), the first
-that connects is kept for that node address. A kept address that stops working is
-forgotten, and the plain route is tried again. At most one search per node address every
-``RETRY_S``.
+that connects is kept for that PC, whichever of its ports is asked. It stays the first
+choice until another one connects (GAP-319: a sender cut off for 3 s was then asked by the
+plain route and stayed "lost" up to 30 s, longer than a test waits for it). At most one
+search per node address every ``RETRY_S``.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ RETRY_S = 30.0
 PROBE_TIMEOUT_S = 1.0
 
 _lock = threading.Lock()
-_chosen: dict[tuple[str, int], str] = {}
+_chosen: dict[str, str] = {}  # node address -> this PC's address that reached it
 _searched_at: dict[tuple[str, int], float] = {}
 
 
@@ -52,40 +54,47 @@ def _connects(source: str, host: str, port: int) -> bool:
         return False
 
 
-def source_for(host: str, port: int) -> str | None:
+def source_for(host: str) -> str | None:
     with _lock:
-        return _chosen.get((host, port))
+        return _chosen.get(host)
 
 
-def forget(host: str, port: int) -> None:
-    with _lock:
-        _chosen.pop((host, port), None)
+def pause_s(host: str) -> float:
+    """How long the next search for ``host`` waits: not at all while this PC does not have
+    the address that reached it (its cable is out for a moment, or a new router gave it
+    another one)."""
+    kept = source_for(host)
+    return RETRY_S if kept is None or kept in local_addresses() else 0.0
 
 
 def find(
     host: str,
     port: int,
     addresses: Callable[[], list[str]] | None = None,
-    connects: Callable[[str, str, int], bool] = _connects,
+    connects: Callable[[str, str, int], bool] | None = None,
     now: Callable[[], float] = time.monotonic,
+    every_s: float = RETRY_S,
 ) -> str | None:
-    """The local address that reaches ``host:port``, or None (searched recently, one
-    address only, or none connects)."""
+    """The local address that reaches ``host:port``, or None (searched recently, nothing
+    to choose from, or none connects). ``every_s=0``: search now, for a step a person
+    started or one that waits for this very PC."""
+    connect = connects or _connects  # both looked up now: tests stub them
     key = (host, port)
     with _lock:
         last = _searched_at.get(key)
-        if last is not None and now() - last < RETRY_S:
+        if last is not None and now() - last < every_s:
             return None
         _searched_at[key] = now()
-    tries = (addresses or local_addresses)()  # looked up now: tests stub it
-    if len(tries) < 2:
+    kept = source_for(host)  # first when several connect: another PC may have that address
+    tries = sorted((addresses or local_addresses)(), key=lambda a: a != kept)
+    if not tries or (len(tries) == 1 and kept in (None, tries[0])):
         return None  # one NIC: the route has nothing to choose
     with ThreadPoolExecutor(len(tries)) as pool:
-        ok = list(pool.map(lambda a: connects(a, host, port), tries))
+        ok = list(pool.map(lambda a: connect(a, host, port), tries))
     for address, good in zip(tries, ok, strict=True):
         if good:
             with _lock:
-                _chosen[key] = address
+                _chosen[host] = address
             return address
     return None
 

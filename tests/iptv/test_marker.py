@@ -66,6 +66,25 @@ def test_uhd_reads(tmp_path: Path) -> None:
     assert got == [Marker(3, i) for i in range(len(frames))], _why(out, got)
 
 
+@needs_ffmpeg
+def test_a_picture_that_starts_after_its_sound_reads_from_frame_0(tmp_path: Path) -> None:
+    """GAP-297: the frame numbers counted from the first picture, the file from its start:
+    every number was off and the movie was refused after hours of making."""
+    src, out = tmp_path / "late.mkv", tmp_path / "ch1.ts"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=48000:duration=2", "-itsoffset", "0.5", "-f", "lavfi",
+         "-i", "testsrc2=size=320x180:rate=30:duration=1.5", "-map", "1:v", "-map", "0:a",
+         "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(src)],
+        check=True,
+    )  # fmt: skip
+    cmd = prepare_command("ffmpeg", QUALITIES["HD"], 1, out, source=src, seconds=2,
+                          preset="ultrafast")  # fmt: skip
+    subprocess.run(cmd, check=True)
+    got = [read(f, 1920, 1080) for f in gray_frames(out)]
+    assert got == [Marker(1, i) for i in range(60)], _why(out, got)
+
+
 def _why(ts: Path, got: list[Marker | None]) -> str:
     """What a failure needs to be understood (seen only on CI so far): the frame types
     in the file and the ffmpeg/x265 build that made it."""

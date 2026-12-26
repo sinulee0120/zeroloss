@@ -16,6 +16,7 @@ from controller.ui.view import (
     MINUS,
     cell_rows,
     device_rows,
+    fault_view,
     finished_line,
     progress,
     setup_rows,
@@ -241,6 +242,18 @@ def test_wifi_change_stays_with_full_history() -> None:
     assert wifi.tooltip.count("\n") == 1  # both changes in the tooltip
 
 
+def test_a_tablets_wifi_change_is_on_its_row_too() -> None:
+    """GAP-307: a tablet has no cards of its own in the status, only what it moved."""
+    a = {"channel": 36, "width_mhz": 80, "band": "5GHz", "bssid": "b"}
+    moved = {"elapsed_s": 10.0, "ts_utc": "2026-09-24T03:34:56Z", "nic": "wlan0", "from": a,
+             "to": {**a, "channel": 149}}  # fmt: skip
+    r = one(status(links=[], via="t460-rx", wifi_changes=[moved]))
+    (wifi,) = r.extra
+    assert wifi.warn == "yellow" and "36 → 149" in wifi.tooltip
+    assert re.fullmatch(r"Wi-Fi 36→149 · 80→80 MHz \(\d\d:\d\d\)", wifi.text)
+    assert one(status(links=[], via="t460-rx")).extra == ()
+
+
 def test_stale_device_goes_grey() -> None:
     r = one(status(age=3.0))
     assert r.color == "grey" and r.icon == "○" and r.dim
@@ -389,7 +402,32 @@ def test_result_popup_text() -> None:
     lost = result_view(r | {"verdict_reason": "device_lost: rx: no answer for 10 s"}, "/rep")
     assert lost.title.endswith("(a device stopped answering: rx: no answer for 10 s)")
     ok = result_view(r | {"verdict": "PASS", "verdict_reason": "planned_time_reached"}, "/rep")
-    assert ok.color == "green"
+    assert ok.color == "green" and "Retry report" not in ok.body
+    owed = result_view(r, "/rep", owed=True)  # GAP-293: its report could not be made yet
+    assert "The report of R1 could not be made yet" in owed.body and "Retry report" in owed.body
+
+
+def test_the_fault_screen_never_shows_another_tests_result() -> None:
+    """GAP-293: after a test whose end broke it said "Report written for <the test before>
+    (PASS)", and a Reset All between tests "The test stopped: unknown"."""
+    fault = {"device": None, "reason": "internal error", "last_ok_utc": None, "run_id": "R2"}
+    run = {"state": "FAULT", "run_id": "R2", "fault": fault,
+           "result": {"run_id": "R1", "verdict": "PASS"}}  # fmt: skip
+
+    def shown(**more: Any) -> tuple[str, str, str]:
+        v = fault_view(Status(True, "b", run | more, ()))
+        assert v is not None
+        return v.title, v.what, v.data
+
+    assert shown()[2] == "No report was written."
+    assert "The report of R2 could not be made yet" in shown(unreported=["R2"])[2]
+    mine = {"run_id": "R2", "verdict": "INCOMPLETE"}
+    assert shown(result=mine)[2].startswith("Report written for R2 (INCOMPLETE).")
+    assert "could not be made yet" in shown(result=mine, unreported=["R1", "R2"])[2]
+    title, what, data = shown(fault=None)  # Reset All, with a PC that did not answer
+    assert title == "Reset All is not complete" and "press Reset All again" in what and not data
+    title, what, data = shown(fault=fault | {"run_id": None, "reason": "Reset All did not x"})
+    assert (title, what, data) == ("Reset All is not complete", "Reset All did not x.", "")
 
 
 def problems_status(flood: int | None = None) -> Status:

@@ -115,6 +115,24 @@ def test_channel_change_across_a_drop_is_reported(tmp_path: Path) -> None:
     assert back[0].before.wifi.channel == 153
 
 
+def test_a_value_not_read_is_no_change_and_does_not_hide_the_next_one() -> None:
+    """GAP-213: a value one reading missed is unknown, not a change. GAP-308: it must not be
+    what the next reading is compared with either (36, not read, 149: never told)."""
+    w = LinkWatch()
+
+    def at(ch: int | None, width: int | None, ap: str | None = "02:00:00:00:00:01") -> list[Any]:
+        wifi = Wifi(ap, "5GHz", ch, width)
+        return w.update([Link("wlan0", "10.0.0.5", True, None, None, 0, wireless=True, wifi=wifi)])
+
+    at(36, 80)
+    assert at(None, None) == [] and at(36, 80) == []
+    assert at(None, None, None) == []
+    (move,) = at(149, 80)
+    was = move.before.wifi
+    assert (move.kind, was.channel, was.width_mhz, was.bssid) == (
+        "wifi", 36, 80, "02:00:00:00:00:01")  # fmt: skip
+
+
 def test_real_cases_are_reported(tmp_path: Path) -> None:
     """2.5 G -> 1 G, 1 G -> 100 M, -> 10 M, down, up, and a flap within one second."""
     root, proc = tmp_path / "net", tmp_path / "w"

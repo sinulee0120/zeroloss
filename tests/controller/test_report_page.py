@@ -109,6 +109,29 @@ def test_quick_ranges_devices_and_the_verdict_stays(browser: Any, tmp_path: Path
     assert cells(page, "b|2") == 0 and "dev=a%7C1" in page.url
 
 
+def test_the_table_has_the_columns_of_every_box(browser: Any, tmp_path: Path) -> None:
+    """GAP-306: the columns were the first box's alone: grey (no data, no values) or wired,
+    it hid the signal and every number of the others."""
+    d = make_run(tmp_path, hours=1.0)
+    r = json.loads((d / "summary.json").read_text("utf-8"))
+
+    def val(key: str, label: str, value: float) -> dict[str, Any]:
+        return {"key": key, "label": label, "unit": "", "value": value, "bad": False}
+
+    first, second = (x["cells"] for x in r["devices"])
+    first[0] |= {"color": "grey", "reasons": ["no data"], "values": []}
+    for c in first[1:]:
+        c["values"] = [val("lost", "Lost", 0), val("jitter_max", "Jitter max", 2)]
+    for c in second:
+        c["values"] = [val("rssi_min", "RSSI min", -61), val("lost", "Lost", 0)]
+    write_report(d, r, {"module": "iptv"})
+    page = browser.new_page()
+    page.goto((d / "report.html").as_uri())
+    heads = page.locator("#list th").all_inner_texts()
+    assert heads[4:7] == ["RSSI min", "Lost", "Jitter max"]
+    page.close()
+
+
 def test_the_url_keeps_the_range(browser: Any, tmp_path: Path) -> None:
     d = make_run(tmp_path)
     page = browser.new_page()

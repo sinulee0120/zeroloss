@@ -136,6 +136,23 @@ def test_wifi_change_across_a_drop_is_kept_for_the_screen() -> None:
     assert [(c["from"]["channel"], c["to"]["channel"]) for c in w.wifi_changes] == [(153, 40)]
 
 
+def test_a_wifi_value_not_read_is_no_change_on_the_screen() -> None:
+    """GAP-308: "Wi-Fi 6→6 · 40→? MHz" stood in yellow to the end of the test."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from controller.run import DeviceWatch, RunController
+
+    w = DeviceWatch(device=cast(Any, None), client=cast(Any, None))
+    me = cast(RunController, SimpleNamespace(_measure_start=None))
+    for ch, width in ((6, 40), (6, None), (6, 40), (None, None), (11, 40)):
+        wifi = {"channel": ch, "width_mhz": width, "band": "2.4GHz", "bssid": "b"}
+        RunController._note_wifi(me, w, [{"nic": "wlx0", "ip": "10.0.0.7", "up": True,
+                                          "wifi": wifi}])  # fmt: skip
+    (c,) = w.wifi_changes
+    assert (c["from"]["channel"], c["to"]["channel"], c["from"]["width_mhz"]) == (6, 11, 40)
+
+
 def test_a_wifi_card_that_dropped_is_not_a_wired_link_left_down() -> None:
     """2026-10-22: the T460's home Wi-Fi dropped 3 s at 03:00:09; down it looked wired and
     "LAN link down since 03:00:09" stayed on the screen for 8 hours."""
@@ -148,6 +165,16 @@ def test_a_wifi_card_that_dropped_is_not_a_wired_link_left_down() -> None:
     assert j.checks("t460") == []
     j.update("t460", [wifi], 4.0)
     assert j.checks("t460") == []
+
+
+def test_a_wifi_card_whose_values_cannot_be_read_is_no_wired_link() -> None:
+    """GAP-314: a wireless card always has "wifi" (null: not read); it was taken for a cable
+    of unknown speed, then for one that was pulled out."""
+    j = judge()
+    unread = {"nic": "wlan0", "ip": "10.0.0.8", "up": True, "wifi": None}
+    j.update("rx", [wired(1000, nic="eth0"), unread], 1.0)
+    j.update("rx", [wired(1000, nic="eth0"), {**unread, "up": False, "ip": None}], 2.0)
+    assert [c["nic"] for c in j.checks("rx")] == ["eth0"]
 
 
 def test_a_card_with_no_cable_and_no_address_since_the_start_is_not_judged() -> None:

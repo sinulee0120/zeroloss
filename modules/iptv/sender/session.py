@@ -203,6 +203,8 @@ class SenderSession:
         self.ssrc = new_ssrc(self.cfg.ch)
         c = self.cfg
         self._dir.mkdir(parents=True, exist_ok=True)
+        log_path = self._dir / f"tsp_ch{c.ch}{c.tag}.log"
+        log_path.unlink(missing_ok=True)  # before the pacer: this may refuse (Windows)
         if c.paced:  # tsp sends to the pacer on loopback; the pacer to the destination
             via = udp_pacer.free_loopback_port()
             self._start_pacer(via)
@@ -212,8 +214,6 @@ class SenderSession:
                 c.tsp, c.file, c.dest_ip, c.port, c.muxrate_bps, self.ssrc, c.ttl,
                 c.local_address, c.local_port,
             )  # fmt: skip
-        log_path = self._dir / f"tsp_ch{c.ch}{c.tag}.log"
-        log_path.unlink(missing_ok=True)
         self._runner = ProcessRunner(f"tsp_ch{c.ch}{c.tag}", argv, self._procs, log_path)
         self._log = _RateLog(log_path)
         streak = 0
@@ -412,7 +412,8 @@ class SenderSession:
             return
         try:
             self._launch()
-        except ZlError:
+        except (ZlError, OSError):
+            self._stop_pacer()
             self.flow.move(State.FAULT, reason="restart failed")
             return
         self.restarts += 1  # counted once the new tsp is stable, as status shows it

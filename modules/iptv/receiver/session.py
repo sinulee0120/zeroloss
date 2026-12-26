@@ -43,7 +43,15 @@ from typing import Any
 from core.blocks import wifi_power
 from core.blocks.host_counters import Deltas, nic_counters, udp_counters
 from core.blocks.leave_watch import FrameSource, LeaveResult, LeaveWatch, PacketSource
-from core.blocks.link_monitor import nic_of, read_station
+from core.blocks.link_monitor import (
+    ADDRESS,
+    NO_ADDRESS,
+    SPOT,
+    known,
+    moved,
+    nic_of,
+    read_station,
+)
 from core.blocks.m2u_check import M2uCounter, is_wireless
 from core.blocks.udp_receiver import UdpReceiver, clock_ns
 from core.desktop_jobs import DesktopJobs
@@ -61,7 +69,7 @@ from modules.iptv.receiver.remote_player import RemotePlayer
 from modules.iptv.receiver.zap import Zap
 from modules.iptv.sender.prime import prime_payload, stop_payload
 from modules.iptv.summary_rules import make_summarizer, shape
-from modules.iptv.warmup import START_MAX_S
+from modules.iptv.warmup import JOIN_WAIT_S, START_MAX_S
 
 # the session's own clock (ticks, channel-change times): 2026-11-21 review, Windows'
 # monotonic clock moves in 15.6 ms steps, so a Windows zap's times were 15 ms off and out
@@ -160,7 +168,7 @@ class ReceiverSession:
         self._sock: UdpReceiver | None = None
         self._recorder: Recorder | None = None
         self._summarizer = make_summarizer(cfg.cell_s)
-        self._buf: deque[tuple[bytes, int]] = deque()
+        self._buf: deque[tuple[bytes, int, int | None]] = deque()  # packet, time, card
         self._relay_sock: socket.socket | None = None  # primed: flow 0 to the player
         self.relay_dropped = 0  # player copies not handed over (never the analyzer's)
         self._relay_told = 0
@@ -187,6 +195,10 @@ class ReceiverSession:
         self._told_leave_unchecked = False
         self._success_timeout_s = float(DEFAULTS["S-47"])
         self._evidence: Evidence | None = None  # S-30, made at the first second (warm-up)
+        # GAP-321: the stream came by another card in the second before; it was told; and
+        # for how many seconds since then it has come by the card under test
+        self._other_before = self._other_said = False
+        self._own_s = 0
 
     @property
     def _player_dir(self) -> Path:
@@ -339,7 +351,7 @@ class ReceiverSession:
             while not self._halt.is_set() and not stop.is_set():
                 p = sock.receive(0.2)
                 if p is not None:
-                    self._buf.append((p.data, p.arrival_ns))
+                    self._buf.append((p.data, p.arrival_ns, p.card_index))
                     if relay is not None:
                         self._relay(relay, p.data)
         except Exception as e:
@@ -372,26 +384,47 @@ class ReceiverSession:
     def _rejoin_when_silent(self, sock: UdpReceiver, got: int) -> None:
         """2026-10-17: the USB Wi-Fi card was moved to another port; the group membership
         went with the old card and the test recorded nothing for 10 minutes while
-        RUNNING. Nothing for REJOIN_AFTER_S: join again on the card's address (it may
-        come back as a new card); told once when it fails and once when it works."""
+        RUNNING. Nothing for REJOIN_AFTER_S: join again if another card has the card's
+        address now; told once when it fails and once when it works, or when the card has
+        its address again (GAP-317: the silence after that is not the receiver's). On the
+        same card nothing is sent (GAP-134, GAP-315): the router forgot this receiver, or
+        stopped sending, and asking again would hide it."""
+        back = {"nic": self._nic, "kind": ADDRESS, "clears": ["ZL-NET-015"]}
         if got:
             if self._silent_s >= REJOIN_AFTER_S:
-                self._event("ZL-INFO", "info", f"CH{self.cfg.ch}: the stream comes again",
-                            {"clears": ["ZL-NET-015"]})  # fmt: skip
+                self._event("ZL-INFO", "info", f"CH{self.cfg.ch}: the stream comes again", back)
             self._silent_s, self._rejoin_said = 0, False
             return
         self._silent_s += 1
         if self._silent_s % REJOIN_AFTER_S or sock.group is None:
             return
-        why = sock.rejoin()
-        if why is None:
-            self._event("ZL-INFO", "info", f"CH{self.cfg.ch}: nothing for {self._silent_s} s, "
-                        f"joined {sock.group} again on {self.cfg.interface_ip}")  # fmt: skip
-        elif not self._rejoin_said:
-            self._rejoin_said = True
-            self._event("ZL-NET-015", "warn", f"CH{self.cfg.ch}: no stream for "
-                        f"{self._silent_s} s and the test card cannot join ({why}): "
-                        "the card is gone or has no address")  # fmt: skip
+        joined = sock.rejoin()
+        if isinstance(joined, str):
+            if not self._rejoin_said:
+                self._rejoin_said = True
+                self._event("ZL-NET-015", "warn", f"CH{self.cfg.ch}: no stream for "
+                            f"{self._silent_s} s and the test card cannot join ({joined}): "
+                            "the card is gone or has no address", self._no_address())  # fmt: skip
+        elif joined or self._rejoin_said:
+            what = (f"nothing for {self._silent_s} s, joined {sock.group} again on" if joined
+                    else "the test card has its address again:")  # fmt: skip
+            self._event("ZL-INFO", "info", f"CH{self.cfg.ch}: {what} {self.cfg.interface_ip}",
+                        back)  # fmt: skip
+            self._rejoin_said = False
+
+    def _no_address(self) -> dict[str, Any]:
+        """The test card in a NET-015 of ours, as the node's own link events have it
+        (``link_event``). GAP-317: with no address in it the Controller took it for a card
+        the test does not use and only noted it. ``wifi``: a Wi-Fi card (``about_wifi``)."""
+        card: dict[str, Any] = {"nic": self._nic}
+        if self._power_nic is not None or self._last_wifi:
+            card["wifi"] = None
+        return {"nic": self._nic, "kind": NO_ADDRESS, "after": {**card, "ip": None},
+                "before": {**card, "ip": self.cfg.interface_ip},
+                "why": "The network card of this test is away or has no IP address, so "
+                       "nothing can reach this PC.",
+                "fix": "Check that this PC is on the router's network (cable or Wi-Fi) and gets "
+                       "an address. The test goes on by itself when it does."}  # fmt: skip
 
     def _close_second(self, a: StreamAnalyzer, final: bool) -> None:
         sock = self._sock
@@ -402,11 +435,13 @@ class ReceiverSession:
             # the first measured second, so a loss there had a clip saying "every RTP packet
             # came" and no analysis; the warm-up now fills the clip's ring too
             ev = self._evidence = self._make_evidence()
-        got = 0
+        got = other = 0
+        card = self._card_no(sock)
         while self._buf:
-            data, t = self._buf.popleft()
+            data, t, came_by = self._buf.popleft()
             a.on_datagram(data, t)
             got += 1
+            other += card is not None and came_by not in (None, card, LOOPBACK)
             if ev is not None:
                 ev.feed(data, t)
         self._rejoin_when_silent(sock, got)
@@ -429,6 +464,8 @@ class ReceiverSession:
             playback=play.record_keys() if play is not None else None,
             elapsed=None if e0 is None else self._tick_n - e0 + (1 if final else 0),
         )
+        if card is not None:
+            counters |= self._by_card(got, other, int((rec or {}).get(k.REORDERED) or 0))
         if not was_measuring and a.measuring:
             if e0 is None:
                 self._e0 = self._tick_n + 1
@@ -452,12 +489,8 @@ class ReceiverSession:
                     {**a.startup.to_dict(), "ch": self.cfg.ch},
                 )
         if a.failed and self.flow.state is State.STARTING:
-            self._event(
-                "ZL-RUN-009",
-                "error",
-                f"Start failed: warm-up not done ({', '.join(a.startup.unmet)})",
-                a.startup.to_dict(),
-            )
+            code, text = self._why_not_started(a)
+            self._event(code, "error", text, a.startup.to_dict())
             self._halt.set()
             threading.Thread(target=self._rollback, name="iptv-rollback", daemon=True).start()
             return
@@ -471,9 +504,50 @@ class ReceiverSession:
             )
         self._advance_zap(a, play.pb if play is not None else None)
         if rec is not None and self._recorder is not None:
-            self._emit(rec | counters)
+            rec |= counters
+            self._emit(rec)
             if self._evidence is not None:
                 self._keep_evidence(self._evidence.on_second(rec, now))
+
+    def _card_no(self, sock: UdpReceiver) -> int | None:
+        """The number of the card under test, where the socket says which card each packet
+        came in by (primed, Linux). None: it cannot be told."""
+        if self._nic is None or not getattr(sock, "arrival_card", False):
+            return None
+        try:
+            return socket.if_nametoindex(self._nic)
+        except OSError:  # the card is away for now
+            return None
+
+    def _by_card(self, got: int, other: int, reordered: int) -> dict[str, int]:
+        """GAP-321 (iptv R-32): this second's packets that came in by another card of this
+        PC: the router had that card under the test card's address (07 6-2). When a stream
+        moves to a faster card it overtakes what still waits for the first one, so packets
+        out of order then, or a second later, are not the router's order. Told once, and
+        again when the stream has been back for OTHER_CARD_OVER_S."""
+        keys = {k.OTHER_CARD: other}
+        if reordered and (other or self._other_before):
+            keys[k.OTHER_CARD_REORDERED] = reordered
+        self._other_before = other > 0
+        ch = self.cfg.ch
+        if other:
+            self._own_s = 0
+            if not self._other_said:
+                self._other_said = True
+                self._event(
+                    "ZL-RCV-025",
+                    "warn",
+                    f"CH{ch}: the stream comes in by another "
+                    f"network card of this PC, not by {self._nic}",
+                    {"nic": self._nic},
+                )
+        elif got and self._other_said:
+            self._own_s += 1
+            if self._own_s >= OTHER_CARD_OVER_S:
+                self._other_said = False
+                self._event("ZL-INFO", "info", f"CH{ch}: the stream comes in by {self._nic} "
+                            "again", {"clears": ["ZL-RCV-025"]})  # fmt: skip
+        return keys
 
     def _make_evidence(self) -> Evidence:
         """F23 (2026-10-10, GAP-154): the packet clip of each trouble second always; with
@@ -520,15 +594,28 @@ class ReceiverSession:
             (k.RSSI_DBM, "rssi_dbm"), (k.WIFI_MBPS, "rx_mbps"), (k.WIFI_CH, "channel"),
             (k.WIFI_BW, "width_mhz"), (k.WIFI_BAND, "band"),
         ) if w.get(src) is not None}  # fmt: skip
-        last = self._last_wifi
-        if last is not None:
-            spot = ("channel", "width_mhz", "band")
-            if any(w.get(x) != last.get(x) for x in spot):
-                out[k.WIFI_CH_CHANGED] = 1
-            if w.get("bssid") != last.get("bssid"):
-                out[k.WIFI_BSSID_CHANGED] = 1
-        self._last_wifi = w
+        last = self._last_wifi or {}
+        if moved(last, w, *SPOT):
+            out[k.WIFI_CH_CHANGED] = 1
+        if moved(last, w, "bssid"):
+            out[k.WIFI_BSSID_CHANGED] = 1
+        self._last_wifi = known(last, w)
         return out
+
+    def _why_not_started(self, a: StreamAnalyzer) -> tuple[str, str]:
+        """The code and the text of a warm-up that ended without measuring (09 RUN-009 names
+        the steps). Only the picture missing while the channel came, its first packet in
+        time (NET-003), is this PC's player: RCV-019, which ends the start (GAP-268).
+        GAP-304: it was RUN-009, and beside other receivers the Controller went on without
+        this PC and said that it received nothing."""
+        up = a.startup
+        dark = self.player is not None and not self.player.first_frame
+        if dark and up.unmet == ["first_frame"] and up.first_packet_ns is not None:
+            wait_s = (up.first_packet_ns - up.join_ns) / NS_PER_S
+            if wait_s <= JOIN_WAIT_S:
+                return "ZL-RCV-019", ("Player did not start: no picture in "
+                                      f"{up.warmup_seconds} s while the channel came")  # fmt: skip
+        return "ZL-RUN-009", f"Start failed: warm-up not done ({', '.join(up.unmet)})"
 
     def _settled(self, play: Any) -> bool:
         """The warm-up's playback condition: the first picture, then SETTLE_OK_S seconds of
@@ -851,6 +938,7 @@ class ReceiverSession:
             bool(sock and sock.kernel_timestamps),
             playback=self.cfg.playback is not None,
             success_timeout_s=self._success_timeout_s,
+            bssid=(self._last_wifi or {}).get("bssid"),
         )
 
     def _player_config(self) -> PlayerConfig:
@@ -1041,11 +1129,13 @@ SETTLE_OK_S = 2  # 05 2.1-2: seconds of steady playback before measuring
 SETTLE_MAX_S = 5  # ... at the latest this long after the first picture
 STATION_EVERY_S = 10.0  # 05 1.9 full Wi-Fi read
 STATION_EMPTY_MAX = 3
+LOOPBACK = 1  # Linux gives ``lo`` this number: a sender on this PC, not another card
+OTHER_CARD_OVER_S = 3  # GAP-321: the stream is back by the card under test
 
 
 def _open_receiver(cfg: ReceiverConfig) -> UdpReceiver:
     size = int(DEFAULTS["S-27"])
     port = cfg.flow_port(0)
     if cfg.prime is not None and port is not None:  # primed: unicast, no group (iptv 4.5)
-        return UdpReceiver(port, None, cfg.interface_ip, rcvbuf_bytes=size)
+        return UdpReceiver(port, None, cfg.interface_ip, rcvbuf_bytes=size, arrival_card=True)
     return UdpReceiver(cfg.port, cfg.group, cfg.interface_ip, rcvbuf_bytes=size)

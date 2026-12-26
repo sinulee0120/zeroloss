@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             os.set_blocking(out, False)
 
     def report(d: dict[str, Any]) -> None:
-        with contextlib.suppress(BlockingIOError):
+        with contextlib.suppress(OSError):  # a full or broken pipe: sending goes on (GAP-280)
             os.write(out, (json.dumps({"pace": d}) + "\n").encode())
 
     # off the CPUs busy with interrupts, and not on another channel's sender's CPU

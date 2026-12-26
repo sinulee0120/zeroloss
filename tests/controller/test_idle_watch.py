@@ -19,6 +19,7 @@ import controller.service as service_mod
 from controller.run import RunState
 from controller.service import ControllerService
 from core.node import Node
+from core.protocol import source_pick
 from core.protocol.client import NodeClient
 
 REPO = Path(__file__).resolve().parents[2]
@@ -67,6 +68,36 @@ def test_a_device_that_does_not_answer_is_false(svc: ControllerService, agent: N
     agent.stop()
     with ThreadPoolExecutor(2) as pool:
         assert svc._idle_round(clients, pool) == {"rx": False}
+    for c in clients.values():
+        c.close()
+
+
+def test_a_pc_just_turned_on_is_looked_for_without_holding_the_others(
+    svc: ControllerService, agent: Node, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-319: the sender is reached from the test card only, and a search that found it off
+    was not made again for 30 s. It is made every few seconds, and the round (which keeps
+    the other PCs' screens "Connected") never waits for it."""
+    asked: list[tuple[int, float]] = []
+    go = threading.Event()
+
+    def slow(host: str, port: int, every_s: float = source_pick.RETRY_S) -> None:
+        asked.append((port, every_s))
+        if every_s == service_mod.IDLE_SEARCH_S:
+            go.wait(20.0)
+
+    monkeypatch.setattr(source_pick, "find", slow)
+    port = agent.api.port
+    agent.stop()
+    clients: dict[str, NodeClient] = {}
+    with ThreadPoolExecutor(2) as pool:
+        t0 = time.monotonic()
+        assert svc._idle_round(clients, pool) == {"rx": False}
+        took = time.monotonic() - t0
+        go.set()
+    assert took < 10.0  # not the 20 s of the search
+    assert (port, service_mod.IDLE_SEARCH_S) in asked
+    assert service_mod.IDLE_SEARCH_S < source_pick.RETRY_S
     for c in clients.values():
         c.close()
 
@@ -222,6 +253,30 @@ def test_this_pcs_own_node_does_not_echo_the_buses_events(svc: ControllerService
     assert got == []
 
 
+def test_a_full_disk_on_this_pc_ends_the_test_as_on_any_pc(svc: ControllerService) -> None:
+    """GAP-310 (09 RCV-008): this PC's node shares the bus, so its events are not forwarded;
+    its "disk full" was passed over with them, and a throughput test with this PC in it
+    ended as "stopped its part of the test" (a lost PC, FAULT) instead of disk_low."""
+    from controller.run import DeviceWatch
+
+    run = svc.run
+    assert run.own is not None
+    me, _ = run.own()
+    w = DeviceWatch(me, NodeClient("127.0.0.1", 1, "b", me.name))
+    full = {"code": "ZL-RCV-008", "level": "error", "text": "Disk full: 150 MB free",
+            "data": {"path": "x"}}  # fmt: skip
+    try:
+        run._forward_events(w, [{**full, "level": "warn"},
+                                {**full, "device": "rx", "data": {"from_node": True}}])  # fmt: skip
+        assert run._stop_asked == ""  # only low; and another PC's, told by its own heartbeat
+        run._forward_events(w, [full], before=True)
+        assert run._stop_asked == ""  # from before this start
+        run._forward_events(w, [full])
+        assert run._stop_asked == f"disk_low: {me.name}"
+    finally:
+        run._stop_asked = ""
+
+
 def test_a_band_password_goes_only_to_the_join_and_an_empty_one_means_none(
     svc: ControllerService,
 ) -> None:
@@ -274,6 +329,91 @@ def test_a_tablets_event_goes_under_the_tablet_not_its_pc(svc: ControllerService
         "rx|ZL-TAB-019",
         "rx|ZL-RCV-008",
     ]
+
+
+Spot = tuple[int, int, str]  # Wi-Fi channel, width, access point
+
+
+def _wifi_move(code: str, a: Spot, b: Spot, **data: object) -> dict[str, object]:
+    """A node's event of a Wi-Fi move from ``a`` to ``b``."""
+
+    def link(x: Spot) -> dict[str, object]:
+        wifi = {"channel": x[0], "width_mhz": x[1], "bssid": x[2], "band": "5GHz"}
+        return {"nic": "wlan0", "ip": None, "up": True, "wifi": wifi}
+
+    kind = "roam" if code == "ZL-NET-017" else "wifi"
+    said = {"nic": "wlan0", "kind": kind, "before": link(a), "after": link(b), **data}
+    return {"code": code, "level": "warn", "text": "Wi-Fi changed", "data": said}
+
+
+def test_a_tablets_wifi_move_is_the_tests_whatever_its_pc_receives_on(
+    svc: ControllerService,
+) -> None:
+    """GAP-307: judged by the PC it hangs on (a wired one here) a tablet's move was "not a
+    test network card, only noted"; its row shows it as a wireless PC's does."""
+    import types
+
+    from controller.run import DeviceWatch
+    from modules.iptv.run import on_test_nic
+
+    got: list[str] = []
+    svc.run.bus.subscribe(lambda e: got.append(f"{e.device}|{e.code}|{e.level}"))
+    dev, run = svc.devices.get("rx"), svc.run
+    w = DeviceWatch(dev, NodeClient("127.0.0.1", 1, "b", dev.name))
+    w.relayed = {"tablet-1": {"color": "green", "why": "", "items": []}}
+    kept = run._plan, run._rules, run._watch
+    run._plan = types.SimpleNamespace(
+        sender="snd",
+        tablets={"tablet-1": ("rx", "A1")},
+        receivers=[("tablet-1", 1)],
+        nics={"rx": "10.0.0.9"},
+    )
+    run._rules = types.SimpleNamespace(on_test_nic=on_test_nic,
+                                       node_of=lambda p, d: p.tablets.get(d, (d,))[0])  # fmt: skip
+    run._watch = {"rx": w}
+    a, b = (36, 80, "02:00:5e:00:00:01"), (149, 80, "02:00:5e:00:00:01")
+    try:
+        run._forward_events(w, [_wifi_move("ZL-NET-016", a, b, device="tablet-1"),
+                                _wifi_move("ZL-NET-016", a, b)])  # fmt: skip
+        rows = run._relayed_status()
+    finally:
+        run._plan, run._rules, run._watch = kept
+    assert got == ["tablet-1|ZL-NET-016|warn", "rx|ZL-NET-016|info"]
+    (c,) = rows["tablet-1"]["wifi_changes"]
+    assert (c["from"]["channel"], c["to"]["channel"], c["to"]["width_mhz"]) == (36, 149, 80)
+    assert w.wifi_changes == []  # the PC's own card did not move
+
+
+def test_the_wifi_a_test_changes_itself_is_only_noted(svc: ControllerService) -> None:
+    """GAP-309 (R20261030-220216): a throughput test moves its card 5 -> 2.4 -> 5 GHz; nine
+    warnings a test said the router's Wi-Fi had changed. The same access point on another
+    channel is the router's doing and stays a warning."""
+    import types
+
+    from controller.run import DeviceWatch
+
+    got: list[tuple[str, str]] = []
+    svc.run.bus.subscribe(lambda e: got.append((e.code[-3:], e.level)))
+    dev, run = svc.devices.get("rx"), svc.run
+    w = DeviceWatch(dev, NodeClient("127.0.0.1", 1, "b", dev.name))
+    kept = run._plan, run._rules
+    run._plan = types.SimpleNamespace(sender="snd")
+    run._rules = types.SimpleNamespace(changes_links=True)
+    ap5, ap2 = "02:00:5e:00:00:01", "02:00:5e:00:00:02"
+    other_card = {"code": "ZL-NET-016", "level": "warn", "text": "this PC's other Wi-Fi card is "
+                  "on 2.4 GHz too", "data": {"module": "throughput", "nic": "wlp4"}}  # fmt: skip
+    try:
+        run._forward_events(w, [
+            _wifi_move("ZL-NET-017", (149, 80, ap5), (7, 20, ap2)),  # the next band's network
+            _wifi_move("ZL-NET-016", (149, 80, ap5), (7, 20, ap2)),
+            _wifi_move("ZL-NET-016", (149, 80, ap5), (149, 40, ap5)),  # S-62: the card's width
+            _wifi_move("ZL-NET-016", (149, 80, ap5), (36, 80, ap5)),  # the router moved
+            other_card,
+        ])  # fmt: skip
+    finally:
+        run._plan, run._rules = kept
+    assert got == [("017", "info"), ("016", "info"), ("016", "info"), ("016", "warn"),
+                   ("016", "warn")]  # fmt: skip
 
 
 def test_the_senders_wifi_turned_off_for_the_test_is_said(svc: ControllerService) -> None:
@@ -338,3 +478,36 @@ def test_a_player_that_did_not_start_fails_the_start(svc: ControllerService) -> 
         assert "no player for module iptv" in e.value.detail  # the node's own reason
     finally:
         run._plan, run.state = plan, state
+
+
+def test_a_tablet_that_showed_no_picture_fails_the_start_by_its_name(
+    svc: ControllerService,
+) -> None:
+    """GAP-304 (09 TAB-015, as GAP-268 for a PC): the row, the reason and what to do are the
+    tablet's, not those of the PC it hangs on."""
+    import types
+
+    from controller.precheck import DeviceError
+    from controller.run import DeviceWatch
+
+    dev = svc.devices.get("rx")
+    w = DeviceWatch(dev, NodeClient("127.0.0.1", 1, "b", dev.name))
+    run = svc.run
+    plan, state = run._plan, run.state
+    run._plan = types.SimpleNamespace(sender="snd", tablets={"tablet-1": ("rx", "A1")})
+    said = "Player did not start on tablet-1: no picture in 15 s"
+    ev = {"code": "ZL-TAB-015", "level": "error", "text": said, "data": {"device": "tablet-1"}}
+    try:
+        run.state = RunState.RUNNING  # a test that is on goes on (09: TAB-016 from then)
+        run._forward_events(w, [ev])
+        run._fail_without_player({"rx"})
+        run.state = RunState.PREPARING
+        run._forward_events(w, [ev])
+        with pytest.raises(DeviceError) as e:
+            run._fail_without_player({"rx"})
+    finally:
+        run._plan, run.state, run._no_player = plan, state, {}
+    assert (e.value.code, e.value.device) == ("ZL-TAB-015", "tablet-1")
+    assert e.value.what == "Player did not start on tablet-1"
+    assert said in e.value.why and e.value.detail == said
+    assert "ZeroLoss app" in e.value.fix and "Agent Desktop" not in e.value.fix

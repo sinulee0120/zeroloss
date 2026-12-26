@@ -18,6 +18,7 @@ from core.protocol.envelope import ZlError
 from modules.iptv import record_keys as k
 from modules.iptv.receiver.session import ReceiverConfig, ReceiverSession
 from modules.iptv.rtp_synth import NS_PER_S
+from modules.iptv.summary_rules import make_summarizer
 from tests.blocks.test_leave_watch import frame
 from tests.blocks.test_udp_receiver import multicast_works
 from tests.iptv.test_receiver_session import Sender, wait_state
@@ -256,6 +257,23 @@ def test_held_group_is_not_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
 
 
+def test_a_wifi_value_not_read_is_no_move(tmp_path: Path) -> None:
+    """GAP-308 (R20261031-175920: width 40, not read, 40): each missed reading was marked
+    twice as a move, and the box's number of moves is compared with the last test's (F24)."""
+    at = {"rssi_dbm": -29.0, "rx_mbps": 867.0, "band": "5GHz"}
+    missed = {**at, "channel": None, "width_mhz": None, "bssid": None}
+    readings = iter([
+        {**at, "channel": 36, "width_mhz": 40, "bssid": "a"}, missed,
+        {**at, "channel": 36, "width_mhz": 40, "bssid": "a"}, missed,
+        {**at, "channel": 149, "width_mhz": 40, "bssid": "b"},  # moved while not read
+    ])  # fmt: skip
+    cfg = ReceiverConfig("R1", "pc", 1, G1, 46999, interface_ip="192.168.45.190", cell_s=5)
+    s = ReceiverSession(cfg, tmp_path, EventBus(), wifi_of=lambda ip: next(readings, None))
+    seen = [s._wifi_keys() for _ in range(5)]
+    assert [(x.get(k.WIFI_CH_CHANGED), x.get(k.WIFI_BSSID_CHANGED)) for x in seen] == [
+        (None, None)] * 4 + [(1, 1)]  # fmt: skip
+
+
 def test_wifi_keys_follow_the_receiving_card(tmp_path: Path) -> None:
     """02 7 (GAP-104 3): the node's reading of the card the receiver joined on, every
     second; a channel or AP move is marked once; a wired card writes nothing."""
@@ -281,4 +299,8 @@ def test_wifi_keys_follow_the_receiving_card(tmp_path: Path) -> None:
                      k.WIFI_BAND: "5GHz"}  # fmt: skip
     assert k.WIFI_CH_CHANGED not in second and k.WIFI_BSSID_CHANGED not in second
     assert third[k.WIFI_CH_CHANGED] == 1 and third[k.WIFI_BSSID_CHANGED] == 1
+    box = make_summarizer(5)
+    box.add({"e": 0, k.CHANNEL: 1, k.RECEIVED: 1, k.LOST: 0, **third})
+    (piece,) = box.flush()
+    assert s._shape(piece)["wifi"]["bssid"] == "b"  # 02 6: where it was last (GAP-306)
     assert s._wifi_keys() == {}  # wired (or no reading): no Wi-Fi keys at all

@@ -69,6 +69,17 @@ def no_real_time_sync_or_wifi() -> Iterator[None]:
         cls.__init__.__defaults__ = before
 
 
+@pytest.fixture(scope="session", autouse=True)
+def no_real_memory_or_programs() -> Iterator[None]:
+    """A node built by a test does not judge the PC that runs it (SYS-001, RCV-013): little
+    free memory or a Wireshark left open there would make its boxes yellow or stop its test.
+    Tests of the two pass their own readings."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("core.node.mem_free_pct", lambda: 50.0)
+        patch.setattr("core.node.program_names", set)
+        yield
+
+
 def _no_real_adb(argv: Sequence[str], timeout: float) -> tuple[int, str]:
     if list(argv[1:2]) == ["devices"]:
         return 0, "List of devices attached\n"  # no tablets on a test node

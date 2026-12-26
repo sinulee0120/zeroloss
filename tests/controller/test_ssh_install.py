@@ -18,6 +18,7 @@ from agent.deployer.modules import Layout
 from agent.deployer.server import Deployer
 from controller.devices import DeviceList
 from controller.ssh_install import KnownHosts, LinuxInstaller, LinuxRemover, Target
+from core.protocol import source_pick
 from core.protocol.client import NodeClient
 from core.protocol.envelope import ZlError
 from tests.agent.conftest import REPO, module_package
@@ -182,6 +183,19 @@ def test_node_that_never_answers(pc: FakeLinuxPC, tmp_path: Path) -> None:
             target(pc, node_port=free_port(), deployer_port=free_port())
         )
     assert e.value.code == "ZL-INS-014"
+
+
+def test_ssh_leaves_from_the_address_that_reaches_the_pc(
+    pc: FakeLinuxPC, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-319: without a route the sender PC on the router WAN side is reached only from the
+    test card's address; a plain connection leaves by the home Wi-Fi."""
+    monkeypatch.setattr(source_pick, "local_addresses", lambda: ["127.0.0.2"] * 2)
+    pc.arch = "armv7l"  # it stops at the checks: the login has been made
+    with pytest.raises(ZlError):
+        installer(tmp_path).install(target(pc))
+    ssh = pc.asked_from[-2:]  # the search opened and closed its own before
+    assert ssh == ["127.0.0.2", "127.0.0.2"]  # the host key, then the login
 
 
 def test_unreachable_pc(tmp_path: Path) -> None:

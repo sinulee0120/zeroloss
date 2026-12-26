@@ -60,6 +60,24 @@ def test_every_table_row_has_screen_data() -> None:
     assert set(table()) == set(entries())
 
 
+def test_a_setting_shown_as_not_built_is_read_by_no_program() -> None:
+    """GAP-312: the results web read S-44 for three months while the screen showed the
+    setting grey, "comes in a later build": nobody could narrow who may look."""
+    code = "\n".join(
+        p.read_text(encoding="utf-8")
+        for d in ("core", "controller", "agent", "modules")
+        for p in (ROOT / d).rglob("*.py")
+    )
+    works = [
+        sid
+        for sid, e in entries().items()
+        if isinstance(ui := e["ui"], dict)
+        and "later build" in str(ui["available"])
+        and f'"{sid}"' in code
+    ]
+    assert not works, f"used by a program, but grey as not built: {works}"
+
+
 def test_advanced_groups_hold_at_most_seven() -> None:
     """11-ui 1.11: at most 7 items per group on a settings screen."""
     groups: dict[str, int] = {}

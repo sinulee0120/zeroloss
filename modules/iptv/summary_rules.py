@@ -7,13 +7,31 @@ this phase does not measure are ``null`` (20 G-02, the phase table under 02 6).
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from core.blocks.summarizer import Agg, Summarizer
+from core.blocks.summarizer import Agg, Rule, Summarizer
 from modules.iptv import record_keys as k
 from modules.iptv.defaults import DEFAULTS
 
-RULES: dict[str, tuple[str, Agg]] = {
+
+def _seconds_of(state: str) -> Callable[[Mapping[str, Any]], int | None]:
+    """1 for a second whose playback was ``state``; None while playback is off (S-49)."""
+
+    def is_it(rec: Mapping[str, Any]) -> int | None:
+        pb = rec.get(k.PLAYBACK)
+        return None if pb is None else int(pb == state)
+
+    return is_it
+
+
+def _on_other_card(rec: Mapping[str, Any]) -> int | None:
+    """1 for a second with packets by another card of the PC; None where it cannot be told."""
+    n = rec.get(k.OTHER_CARD)
+    return None if n is None else int(n > 0)
+
+
+RULES: dict[str, Rule] = {
     "wifi_rssi_min": (k.RSSI_DBM, Agg.MIN),  # 02 6 ``wifi`` (GAP-104 3)
     "wifi_mbps_min": (k.WIFI_MBPS, Agg.MIN),
     "wifi_band": (k.WIFI_BAND, Agg.LAST),
@@ -39,6 +57,8 @@ RULES: dict[str, tuple[str, Agg]] = {
     "host_drops": (k.HOST_DROPS, Agg.SUM),
     "scan_lost": (k.SCAN_LOST, Agg.SUM),
     "down_s": (k.DOWN_S, Agg.SUM),
+    "other_card_s": (_on_other_card, Agg.SUM),  # GAP-321
+    "other_card_reordered": (k.OTHER_CARD_REORDERED, Agg.SUM),
     "p1_errors": (k.P1_ERRORS, Agg.SUM),
     "sync_loss": (k.SYNC_LOSS, Agg.SUM),
     "sync_byte_err": (k.SYNC_BYTE_ERR, Agg.SUM),
@@ -53,6 +73,8 @@ RULES: dict[str, tuple[str, Agg]] = {
     "decoder_frame_drops": (k.PLAY_DECODER_DROPPED, Agg.SUM),  # absent = not measured
     "audio_underruns": (k.PLAY_AUDIO_LOST, Agg.SUM),
     "freezes": (k.PLAY_FREEZE_STARTED, Agg.SUM),
+    "freeze_s": (_seconds_of("freeze"), Agg.SUM),  # iptv 3.1 "멈춘 시간"
+    "not_playing_s": (_seconds_of("none"), Agg.SUM),  # 09 RCV-020, TAB-016 (GAP-305)
     "player_restarts": (k.PLAY_RESTARTED, Agg.SUM),
     "decoder_errors": (k.PLAY_DECODE_ERRORS, Agg.SUM),
     "zaps": (k.ZAP_COUNT, Agg.SUM),  # channel changes finished (02 7, F19)
@@ -69,6 +91,7 @@ ZERO_WHEN_ABSENT = (
     "loss_events",
     "max_burst",
     "late_discarded",
+    "other_card_reordered",
     "sync_loss",
     "sync_byte_err",
     "pat_err",
@@ -88,8 +111,9 @@ def make_summarizer(cell_s: int = 300) -> Summarizer:
     return Summarizer(RULES, cell_s=cell_s, segment_key=k.CHANNEL)
 
 
-def _wifi(v: dict[str, Any]) -> dict[str, Any] | None:
-    """02 6 ``wifi`` from the 1-second Wi-Fi keys; None for a wired receiver (no keys)."""
+def _wifi(v: dict[str, Any], bssid: str | None) -> dict[str, Any] | None:
+    """02 6 ``wifi`` from the 1-second Wi-Fi keys; None for a wired receiver (no keys).
+    ``bssid``: the access point it was on last (no 1-second key: it would be on every line)."""
     if v.get("wifi_rssi_min") is None and v.get("wifi_band") is None:
         return None
     return {
@@ -98,6 +122,7 @@ def _wifi(v: dict[str, Any]) -> dict[str, Any] | None:
         "band": v.get("wifi_band"),
         "channel": v.get("wifi_channel"),
         "width_mhz": v.get("wifi_width"),
+        "bssid": bssid,
         "channel_changes": int(v.get("wifi_channel_changes") or 0),
         "bssid_changes": int(v.get("wifi_bssid_changes") or 0),
     }
@@ -113,6 +138,7 @@ def shape(
     kernel_timestamps: bool,
     playback: bool = False,
     success_timeout_s: float = float(DEFAULTS["S-47"]),
+    bssid: str | None = None,
 ) -> dict[str, Any]:
     """Summarizer piece -> 02 6 form (without ``run_id``/``device``, added by the module)."""
     v = dict(piece["values"])
@@ -176,13 +202,17 @@ def shape(
             "host_drops": host_drops,
             "scan_lost": v["scan_lost"],
             "down_s": v["down_s"],  # TAB-003: seconds without data while its app was down
+            "other_card_s": v["other_card_s"],  # GAP-321; None: it cannot be told
+            "other_card_reordered": v["other_card_reordered"],
             "rcvbuf_bytes": rcvbuf_bytes,
             "locks_ok": None,  # tablets only (P4)
             "non_video_traffic_bps": None,  # P3
         },
-        "wifi": _wifi(v),
+        "wifi": _wifi(v, bssid),
         "playback": {
-            "freezes": int(v["freezes"] or 0),
+            "freezes": int(v["freezes"] or 0),  # begun here; the seconds are below
+            "freeze_s": int(v["freeze_s"] or 0),
+            "not_playing_s": int(v["not_playing_s"] or 0),
             "frame_drops": v["frame_drops"],  # None: the player's statistics did not move
             "decoder_frame_drops": v["decoder_frame_drops"],  # of frame_drops (GAP-180)
             "audio_underruns": v["audio_underruns"],

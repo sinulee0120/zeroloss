@@ -16,6 +16,8 @@ from controller.run import RunState
 from controller.service import ControllerService
 from controller.wan_route import range_taken
 from core.blocks.wan_nets import NETS, net_of, server_ips
+from core.protocol import source_pick
+from core.protocol.envelope import ZlError
 
 WIN_EN = """Pinging 10.0.0.1 with 32 bytes of data:
 Reply from 10.0.0.2: Destination host unreachable.
@@ -98,6 +100,26 @@ def test_the_sender_moves_when_the_router_uses_its_range(monkeypatch: pytest.Mon
     assert [e.code for e in said] == ["ZL-SND-028", "ZL-INFO"]
 
 
+def test_a_moved_sender_is_looked_for_from_every_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GAP-319: no route is added on Windows, so the new address answers only from the test
+    card's address. The search for that address pauses 30 s after a miss: not here."""
+    svc, _, said = _svc("10.0.0.2", monkeypatch)
+    looked: list[tuple[str, float]] = []
+    monkeypatch.setattr(source_pick, "find", lambda h, p, every_s=30.0: looked.append((h, every_s)))
+    tries = iter([ZlError("DSC-014", "Cannot reach"), None])
+    monkeypatch.setattr(svc._closing, "wait", lambda s: False)
+
+    def answers(dev: Any, host: str, port: int) -> None:
+        if (e := next(tries)) is not None:
+            raise e
+        svc.saved.append(host)
+
+    svc._set_address = answers
+    ControllerService._wan_range_move(svc, ROW)
+    assert looked == [("100.64.0.1", 0)] * 2 and svc.saved == ["100.64.0.1"]
+    assert [e.code for e in said] == ["ZL-SND-028", "ZL-INFO"]
+
+
 def test_nothing_moves_without_another_device_answering(monkeypatch: pytest.MonkeyPatch) -> None:
     svc, node, said = _svc(None, monkeypatch)
     ControllerService._wan_range_move(svc, ROW)
@@ -141,10 +163,9 @@ def test_a_route_to_an_earlier_routers_gateway_is_not_fine() -> None:
     the same card counted as "ok"; Windows sent everything to a gateway that is gone."""
     from controller import wan_route as wr
 
-    lan = {"nic": "이더넷", "index": 7, "router": "172.30.1.254"}
-    assert wr.win_plan({"via": 7, "hop": "172.30.1.254", "cards": [lan]}) == ("ok", lan)
-    assert wr.win_plan({"via": 7, "hop": "192.168.1.1", "cards": [lan]}) == ("add", lan)
-    _, args = wr.elevated_args("10.0.0.0/24", {**lan, "stale": "192.168.1.1"})
+    lan = {"nic": "이더넷", "index": 7, "router": "172.30.1.254", "way": "192.168.1.1"}
+    assert wr.win_plan({"cards": [lan]}) == ("add", lan)
+    _, args = wr.elevated_args("10.0.0.0/24", lan)
     first = args.split(" & ")[:2]
     assert first == ["/c route delete 10.0.0.0 mask 255.255.255.0 192.168.1.1",
                      "route add 10.0.0.0 mask 255.255.255.0 172.30.1.254 if 7"]  # fmt: skip
@@ -156,8 +177,6 @@ def test_a_sender_that_does_not_answer_is_not_a_failed_move(
     """2026-12-04: this PC's cable came out; the sender, last seen on its other card, did not
     answer there either, and the board said "could not leave 100.64.0.1" though no move was
     tried. Only a move that failed is SND-028."""
-    from core.protocol.envelope import ZlError
-
     svc, _, said = _svc("10.0.0.2", monkeypatch)
 
     def unreachable(*a: Any, **k: Any) -> Any:

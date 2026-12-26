@@ -43,7 +43,7 @@ class ResourceMonitor:
         with self._lock:
             return Resources(
                 cpu_pct=self._cpu_pct(),
-                mem_free_pct=_mem_free_pct(),
+                mem_free_pct=mem_free_pct(),
                 disk_free_mb=_disk_free_mb(self._data_dir),
                 proc_mem_mb=_proc_mem_mb(),
             )
@@ -88,7 +88,7 @@ if sys.platform == "win32":  # pragma: no cover - checked on the Windows PC
             ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
         ]
 
-    class _Counters(ctypes.Structure):
+    class ProcessMemory(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS (also programs.py)
         _fields_ = [
             ("cb", wintypes.DWORD),
             ("PageFaultCount", wintypes.DWORD),
@@ -115,7 +115,7 @@ if sys.platform == "win32":  # pragma: no cover - checked on the Windows PC
         total = val(kernel) + val(user)  # kernel time includes idle time
         return total - val(idle), total
 
-    def _mem_free_pct() -> float | None:
+    def mem_free_pct() -> float | None:
         m = _MemStatus()
         m.dwLength = ctypes.sizeof(m)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
@@ -123,7 +123,7 @@ if sys.platform == "win32":  # pragma: no cover - checked on the Windows PC
         return round(100.0 * m.ullAvailPhys / m.ullTotalPhys, 1)
 
     def _proc_mem_mb() -> float | None:
-        c = _Counters()
+        c = ProcessMemory()
         c.cb = ctypes.sizeof(c)
         handle = ctypes.windll.kernel32.GetCurrentProcess()
         if not ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(c), c.cb):
@@ -142,7 +142,7 @@ else:
         total = sum(fields[:8])  # guest time is already inside user
         return total - idle, total
 
-    def _mem_free_pct() -> float | None:
+    def mem_free_pct() -> float | None:
         info: dict[str, int] = {}
         try:
             with open("/proc/meminfo", encoding="ascii") as f:

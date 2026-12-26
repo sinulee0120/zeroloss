@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -44,7 +45,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable
@@ -468,7 +468,7 @@ class VlcPlayer:
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
                 return str(resp.read().decode("utf-8", "replace"))
-        except (urllib.error.URLError, OSError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):  # URLError is an OSError
             return None
 
     def _newest_frame(self) -> int | None:

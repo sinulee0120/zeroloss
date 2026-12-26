@@ -18,6 +18,7 @@ from typing import Any
 from controller.devices import DeviceList
 from core.blocks.discovery import ask, broadcast_addresses
 from core.blocks.wan_nets import FIXED_IP_SENDER, server_ips
+from core.protocol import source_pick
 from core.protocol.client import NodeClient
 from core.protocol.envelope import ZlError
 
@@ -90,6 +91,7 @@ def discover(
     if try_sender:
         tried = "not found"
         for host in sender_try:
+            source_pick.find(host, port, every_s=0)  # from which card of this PC (GAP-319)
             h = _health(host, port, boot_id, 1.0)
             if h is not None:
                 keep({**h, "port": port}, host, "try")

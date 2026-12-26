@@ -238,21 +238,31 @@ class WanIsp:
     # ---------------------------------------------------------------- steps
 
     def _loop(self) -> None:
+        said = ""
         while not self._halt.is_set():
-            with self._lock:
-                mode = self.config["on"]
-                if self.state == "ready":
-                    self._watch_link(auto=mode is None)
-                if self.state == "ready":
-                    self._watch_address()
-                if self._fighting:
-                    pass  # SND-023 said why; adding again would only fight the other program
-                elif mode is True and self.state != "ready":
-                    self._bring_up()
-                elif mode is None and self.auto_allowed and self.state != "ready":
-                    self._auto_step()
-                self._check_requests()
+            try:
+                with self._lock:
+                    self._step()
+                said = ""
+            except Exception as e:  # GAP-286: the role never ends by an error (a full disk)
+                if repr(e) != said:
+                    said = repr(e)
+                    self.emit("ZL-SYS-008", "error", f"ISP role step failed: {said}", {})
             self._halt.wait(self.retry_s)
+
+    def _step(self) -> None:
+        mode = self.config["on"]
+        if self.state == "ready":
+            self._watch_link(auto=mode is None)
+        if self.state == "ready":
+            self._watch_address()
+        if self._fighting:
+            pass  # SND-023 said why; adding again would only fight the other program
+        elif mode is True and self.state != "ready":
+            self._bring_up()
+        elif mode is None and self.auto_allowed and self.state != "ready":
+            self._auto_step()
+        self._check_requests()
 
     def _auto_step(self) -> None:
         """Automatic: the wired NIC that stayed up without an address for ``settle_s``
@@ -453,6 +463,12 @@ class WanIsp:
             self._stop_server()
 
     def _add_address(self, nic: str) -> bool:
+        # noted first (GAP-298): on a full disk the address or the profile stayed on the PC
+        # for good, because turning the role off found no note of it
+        doc = self._lease_doc()
+        before = {k: doc.get(k) for k in ("nic", "added_ip", "nm_profile")}
+        self._write_lease_doc(nic=nic, added_ip=self.server,
+                              nm_profile=NM_PROFILE if self.nm else None)  # fmt: skip
         if self.nm:  # NetworkManager owns the NIC: our profile replaces its old lease
             argv = ["nmcli", "connection", "add", "type", "ethernet", "ifname", nic,
                     "con-name", NM_PROFILE, "ipv4.method", "manual", "ipv4.addresses", self.server,
@@ -465,15 +481,15 @@ class WanIsp:
                 rc, out = self.run(["nmcli", "connection", "up", NM_PROFILE, "ifname", nic], 30.0)
             if rc != 0:
                 self.run(["nmcli", "connection", "delete", NM_PROFILE], 10.0)
+                self._write_lease_doc(**before)
                 self._set("error", f"cannot set {self.server} on {nic}: {out[-200:]}")
                 return False
-            self._write_lease_doc(nic=nic, added_ip=self.server, nm_profile=NM_PROFILE)
             return True
         rc, out = self.run(["ip", "addr", "add", self.server, "dev", nic], 10.0)
         if rc != 0 and "File exists" not in out:
+            self._write_lease_doc(**before)
             self._set("error", f"cannot set {self.server} on {nic}: {out[-200:]}")
             return False
-        self._write_lease_doc(nic=nic, added_ip=self.server, nm_profile=None)
         return True
 
     def _undo_address(self) -> bool:

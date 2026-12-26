@@ -19,6 +19,7 @@ import pytest
 from core.blocks import udp_prime
 from core.events.bus import Event, EventBus
 from core.lifecycle.state_flow import State
+from core.protocol.envelope import ZlError
 from modules.iptv import run as rules
 from modules.iptv.sender.commands import QUALITIES, prepare_command
 from modules.iptv.sender.prime import (
@@ -222,3 +223,75 @@ def test_stop_prime_ends_the_flow_at_once_without_snd_021(hd_file: Path, tmp_pat
         s.stop()
         rx.close()
     assert flow_state(s) is State.IDLE and not tsp_pids()
+
+
+def test_an_error_in_a_start_never_ends_the_wait_for_primes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-286 (2026-12-25 audit): a full disk at a flow's start ended the thread; the
+    receiver went on priming and nothing was ever sent again."""
+    base = next(_bases)
+    events: list[Event] = []
+    bus = EventBus()
+    bus.subscribe(events.append)
+    cfg = SenderConfig(1, tmp_path / "x.ts", "0.0.0.0", 0, 10_000_000, ttl=1,
+                       local_address="127.0.0.1")  # fmt: skip
+    s = PrimedSender(cfg, PrimeFlow("R1", 0, base, base + 1), tmp_path, bus)
+    tried: list[float] = []
+
+    def full(self: object) -> None:
+        tried.append(time.monotonic())
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("modules.iptv.sender.prime.SenderSession.start", full)
+    monkeypatch.setattr("modules.iptv.sender.prime.RETRY_S", 0.2)
+    s.start()
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        end = time.monotonic() + 8
+        while len(tried) < 3 and time.monotonic() < end:
+            rx.sendto(prime_payload("R1", 1, 0), ("127.0.0.1", base + 1))
+            time.sleep(0.1)
+        assert len(tried) >= 3
+        assert sum("No space left" in e.text for e in events) == 1  # said once
+    finally:
+        rx.close()
+        s.stop()
+
+
+def test_a_flow_that_does_not_start_again_is_the_senders_trouble(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-302: the receiver moved (a new NAT port) and the flow's restart failed. Its empty
+    seconds were red, the router's: SYS-008 and SND-019 open no sender window."""
+    base = next(_bases)
+    events: list[Event] = []
+    bus = EventBus()
+    bus.subscribe(events.append)
+    cfg = SenderConfig(1, tmp_path / "x.ts", "0.0.0.0", 0, 10_000_000, ttl=1,
+                       local_address="127.0.0.1")  # fmt: skip
+    s = PrimedSender(cfg, PrimeFlow("R1", 0, base, base + 1), tmp_path, bus)
+    s.flow.move(State.STARTING, reason="test")
+    s.flow.move(State.RUNNING, reason="test")  # it was sending
+    wrong: list[Exception] = [OSError(28, "No space left on device"), ZlError("SND-019", "x", "")]
+
+    def start(self: object) -> None:
+        if wrong:
+            raise wrong.pop(0)
+
+    monkeypatch.setattr("modules.iptv.sender.prime.SenderSession.start", start)
+    monkeypatch.setattr("modules.iptv.sender.prime.RETRY_S", 0.0)
+    prime = prime_payload("R1", 1, 0)
+    with pytest.raises(OSError):
+        s._handle(prime, ("127.0.0.1", 5000))
+    s._not_sending("No space left")  # as the loop does
+    s._handle(prime, ("127.0.0.1", 5000))
+    plan = rules.IptvRun.validate({
+        "schema_version": 1, "module": "iptv", "test_type": "pc", "duration_s": 600,
+        "devices": {"sender": "tx", "receivers": [{"device": "rx", "ch": 1}]}, "quality": "HD",
+        "settings": {}, "files": {"1": "/x.ts"}})  # fmt: skip
+    codes = [e.code for e in events if e.level != "info"]
+    assert codes == ["ZL-SND-005"]  # once
+    assert rules.trouble_of(plan, "tx", codes[0], events[-1].data) == ("sender", True)
+    s._handle(prime, ("127.0.0.1", 5000))
+    assert [e.data["clears"] for e in events if "clears" in e.data] == [["ZL-SND-005"]]

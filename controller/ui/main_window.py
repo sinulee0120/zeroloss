@@ -79,6 +79,7 @@ from controller.cli import (
     INSTALL_LINUX_TIMEOUT_S,
     RESET_TIMEOUT_S,
     START_TIMEOUT_S,
+    STOP_TIMEOUT_S,
     STORAGE_TIMEOUT_S,
 )
 from controller.setup import TEST_TYPE, module_of
@@ -203,7 +204,6 @@ SOURCES = "S-48"  # Source video, on the Test area (11-ui 1.10, GAP-115)
 SOURCES_EVERY_S = 30.0  # S-48 list: read again between tests
 MAKING_EVERY_S = 3.0  # the picked video's making state (GAP-116)
 PREPARE_TIMEOUT_S = 15.0
-STOP_TIMEOUT_S = 600.0  # the report of a long test is written before Stop answers
 SOURCES_TIMEOUT_S = 60.0  # the sender runs ffprobe on every file (iptv 1-1)
 
 
@@ -1943,7 +1943,8 @@ class MainWindow(QMainWindow):
         if not self._modal_open:  # one modal at a time (1.6); waits for its turn
             result = self.store.take_finished()
             if result is not None:
-                self._show_result(result_view(result, self.store.status.reports_dir))
+                owed = result.get("run_id") in (self.store.status.run.get("unreported") or [])
+                self._show_result(result_view(result, self.store.status.reports_dir, owed))
 
     def _after(self, d: Done) -> bool:
         """What an answer leads to: True when Start was refused because the broadcast
@@ -1957,8 +1958,12 @@ class MainWindow(QMainWindow):
             self._start_after_broadcast = False
         if d.name == "stop" and not d.ok:  # never silent (2026-10-09, "Stop does not stop")
             err = d.error or {}
-            self._tell(TEXT["stop_failed_title"], TEXT["stop_failed_body"].format(
-                what=err.get("what") or "no answer", why=err.get("why") or ""))  # fmt: skip
+            if str(err.get("code")).endswith("CTL-007"):  # stopped; only its report failed
+                self._tell(TEXT["stop_no_report_title"],
+                           f"{err.get('why') or ''}\n\n{err.get('fix') or ''}")  # fmt: skip
+            else:
+                self._tell(TEXT["stop_failed_title"], TEXT["stop_failed_body"].format(
+                    what=err.get("what") or "no answer", why=err.get("why") or ""))  # fmt: skip
         if d.name == "install_linux":  # never silent: added, or why not
             self.b_add_linux.setEnabled(True)
             self.b_add_linux.setText(TEXT["add_linux"])

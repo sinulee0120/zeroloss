@@ -119,10 +119,18 @@ def parse_iw(link_out: str, info_out: str) -> Wifi | None:
 def read_wifi(nic: str, proc: Path = Path("/proc/net/wireless")) -> Wifi | None:
     try:
         link = subprocess.run(
-            ["iw", "dev", nic, "link"], capture_output=True, text=True, timeout=IW_TIMEOUT_S
+            ["iw", "dev", nic, "link"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=IW_TIMEOUT_S,
         ).stdout
         info = subprocess.run(
-            ["iw", "dev", nic, "info"], capture_output=True, text=True, timeout=IW_TIMEOUT_S
+            ["iw", "dev", nic, "info"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=IW_TIMEOUT_S,
         ).stdout
     except FileNotFoundError:
         # 2026-12-12: no ``iw`` on the sender ProBook (nothing installs it), so its Wi-Fi
@@ -156,7 +164,7 @@ def read_station(nic: str) -> dict[str, int]:
     (05 1.9: no ``iw`` every second)."""
     try:
         out = subprocess.run(["iw", "dev", nic, "station", "dump"], capture_output=True,
-                             text=True, timeout=IW_TIMEOUT_S).stdout  # fmt: skip
+                             text=True, errors="replace", timeout=IW_TIMEOUT_S).stdout  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
         return {}
     return parse_station(out)
@@ -248,7 +256,8 @@ def _nic_with_extra_address(ip: str) -> str | None:
     old lease, 20 GAP-88); the ioctl above only sees the first one."""
     try:
         out = subprocess.run(["ip", "-o", "-4", "addr", "show", "to", ip], capture_output=True,
-                             text=True, timeout=2.0, check=False).stdout  # fmt: skip
+                             text=True, errors="replace", timeout=2.0,
+                             check=False).stdout  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return None
     fields = out.split()
@@ -411,6 +420,38 @@ def read_links(
     return links
 
 
+# ``kind`` of a receiver's own word that the test card has no address, or has it again
+# (GAP-317; the kinds of ``Change`` are what the card itself was read to do)
+NO_ADDRESS, ADDRESS = "no_address", "address"
+
+
+def about_wifi(data: dict[str, Any]) -> bool | None:
+    """Is this link event (its ``before`` and ``after`` readings, ``Link.to_dict``) about a
+    Wi-Fi card or a tablet, not a cable? A wireless one always has ``wifi``: null while the
+    values cannot be read, as right before it loses its link (GAP-314: 199 of 3,850 kept
+    events, taken for a cable). None: the event has no reading, so it does not say."""
+    sides = [x for k in ("before", "after") if isinstance(x := data.get(k), dict)]
+    return any("wifi" in x for x in sides) if sides else None
+
+
+SPOT = ("channel", "width_mhz", "band")  # where a Wi-Fi card is, with its "bssid"
+
+
+def moved(last: dict[str, Any], now: dict[str, Any], *keys: str) -> bool:
+    """A value that both readings have differs. 2026-12-03 (the Controller PC's Wi-Fi, 6 times
+    "channel None -> 36"): one that a reading does not have (a missed read) is unknown, not a
+    change. The one rule of the link events, a receiver's seconds and the device rows."""
+    return any(
+        last.get(x) is not None and now.get(x) is not None and last[x] != now[x] for x in keys
+    )
+
+
+def known(last: dict[str, Any] | None, now: dict[str, Any]) -> dict[str, Any]:
+    """What the next reading is compared with: this one, with what it missed taken from the
+    one before (GAP-308: channel 36, not read, 149 was never told)."""
+    return {**(last or {}), **{x: v for x, v in now.items() if v is not None}}
+
+
 class LinkWatch:
     """Remembers the last reading and reports what changed since."""
 
@@ -440,29 +481,15 @@ class LinkWatch:
             # 2026-10-09 wireless run: the router moved 153 -> 40 while the card was off the
             # air for 9 s, so the readings around it had no Wi-Fi; compare with the last one
             seen = self._wifi.get(now.nic)
-            a, b = (seen.wifi if seen else None), now.wifi
-            if seen is not None and a and b:
-                # 2026-12-03 (the Controller PC's Wi-Fi, 6 times "channel None -> 36"): a value
-                # one reading does not have (a missed read) is unknown, not a change
-                if _differ(a.bssid, b.bssid):
-                    changes.append(Change(now.nic, "roam", seen, now))
-                if any(
-                    _differ(x, y)
-                    for x, y in (
-                        (a.channel, b.channel),
-                        (a.width_mhz, b.width_mhz),
-                        (a.band, b.band),
-                    )
-                ):
-                    changes.append(Change(now.nic, "wifi", seen, now))  # fmt: skip
-            self._last[now.nic] = now
             if now.wifi:
-                self._wifi[now.nic] = now
+                last, spot = asdict(seen.wifi) if seen and seen.wifi else {}, asdict(now.wifi)
+                if moved(last, spot, "bssid"):
+                    changes.append(Change(now.nic, "roam", seen, now))
+                if moved(last, spot, *SPOT):
+                    changes.append(Change(now.nic, "wifi", seen, now))
+                self._wifi[now.nic] = replace(now, wifi=Wifi(**known(last, spot)))
+            self._last[now.nic] = now
         return changes
-
-
-def _differ(a: Any, b: Any) -> bool:
-    return a is not None and b is not None and a != b
 
 
 def gateway_of(nic: str, route: Path = Path("/proc/net/route")) -> str | None:

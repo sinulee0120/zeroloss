@@ -90,6 +90,29 @@ def test_one_missed_answer_during_warm_up_does_not_end_the_start() -> None:
     assert calls["rx"] == 2
 
 
+def test_a_player_that_showed_nothing_ends_the_start_though_all_measure() -> None:
+    """GAP-304: a tablet without a picture is measured on (its test may be on already), so
+    its TAB-015 and "measuring" come in one answer; the start took it for a good one."""
+    import pytest
+
+    from controller.precheck import DeviceError
+
+    rc: Any = object.__new__(RunController)
+
+    def heartbeat(w: Any) -> dict[str, Any]:
+        rc._no_player = {"tablet-1": ("ZL-TAB-015", "no picture in 15 s")}
+        return {"module_data": {"iptv": {"measuring": True}}}
+
+    rc._plan = SimpleNamespace(receivers=[("rx", 1)], warmup_max_s=30,
+                               tablets={"tablet-1": ("rx", "A1")})  # fmt: skip
+    rc._rules = SimpleNamespace(heartbeat_key="iptv", measuring=lambda d: d.get("measuring"))
+    rc._watch = {"rx": SimpleNamespace(device=SimpleNamespace(name="rx"), last_error="")}
+    rc._heartbeat = heartbeat
+    with pytest.raises(DeviceError) as e:
+        rc._wait_measuring()
+    assert (e.value.code, e.value.device) == ("ZL-TAB-015", "tablet-1")
+
+
 def test_every_pc_hears_from_us_while_a_slow_start_step_waits(monkeypatch: Any) -> None:
     """GAP-243 (2026-12-11 review): the start's steps go one PC at a time; a tablet's
     start that joins a Wi-Fi (up to 30 s) or taps its saved network (GAP-242) left the

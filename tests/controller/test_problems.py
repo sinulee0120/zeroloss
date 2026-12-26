@@ -171,6 +171,27 @@ def test_run_report_lists_the_runs_problems_and_alarm_stats() -> None:
     assert abs(s["per_10_min_avg"] - 4 / 2) < 1e-9  # 4 alarms over 1200 s = 2 windows
 
 
+def test_a_row_says_if_its_link_is_a_wifi() -> None:
+    """GAP-314: the trust line (F25) treats a lost cable and a lost Wi-Fi differently, and a
+    problem row did not say which it was."""
+    b, _ = board()
+    on = {"nic": "wlan0", "wifi": {"channel": 36, "band": "5GHz"}}
+    off = {"nic": "wlan0", "wifi": None}
+
+    def rows(run: str) -> list[bool]:
+        live = next(r for r in b.snapshot()["problems"] if r["code"] == "ZL-NET-015")
+        kept = next(r for r in b.run_report(run, 60)["problems"] if r["code"] == "ZL-NET-015")
+        return [live["wifi"], kept["wifi"]]
+
+    b(ev("ZL-NET-015", run_id="R1", before=on, after=off))
+    assert rows("R1") == [True, True]
+    b(ev("ZL-NET-015", "warn", run_id="R1"))  # "no stream, the card cannot join": which card?
+    assert rows("R1") == [True, True]
+    cable = {"nic": "eth0", "link_mbps": 1000}
+    b(ev("ZL-NET-015", run_id="R2", before=cable, after=cable))  # the next test, by cable
+    assert rows("R2") == [False, False]
+
+
 def test_flood_time_ratio_and_speed_over_100_hours() -> None:
     """A 20-minute flood in a 100 h run: ratio right, and the report stays quick."""
     import time as _t

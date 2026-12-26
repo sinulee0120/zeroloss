@@ -189,6 +189,47 @@ def _send_from(card_ip: str, group: str, port: int) -> None:
         s.sendto(b"x" * 188, (group, port))
 
 
+def test_the_group_is_joined_again_only_on_another_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GAP-315: a receiver does not ask for its channel again, as a set-top box does not
+    (GAP-134, the user's choice), so a router that forgot it is seen. Since GAP-175 it asked
+    after every 3 s of silence. Only a card that is another one now (a USB card moved to
+    another port) has lost its groups; one that is away for now has not, and keeps them."""
+    from core.blocks import udp_receiver
+
+    index: dict[str, int | None] = {"127.0.0.1": 7}
+    monkeypatch.setattr(udp_receiver, "_card_index", lambda ip: index[ip])
+    asked: list[int] = []
+
+    class Spy(socket.socket):
+        def setsockopt(self, *args: object) -> None:
+            asked.append(args[1])  # type: ignore[arg-type]
+            super().setsockopt(*args)  # type: ignore[call-overload]
+
+    with UdpReceiver(next(_ports), G1, interface_ip="127.0.0.1", rcvbuf_bytes=1 << 20) as r:
+        own = r._require_open()
+        monkeypatch.setattr(r, "_sock", Spy(fileno=own.detach()))
+        again = [socket.IP_DROP_MEMBERSHIP, socket.IP_ADD_MEMBERSHIP]
+        assert r.rejoin() is False and asked == []  # the same card: nothing is sent
+        index["127.0.0.1"] = 0
+        assert r.rejoin() == "127.0.0.1: no network card has this address" and asked == []
+        index["127.0.0.1"] = 7
+        assert r.rejoin() is False and asked == []  # back: so is its membership
+        index["127.0.0.1"] = 9
+        assert r.rejoin() is True and asked == again  # another card has the address now
+        assert r.rejoin() is False and asked == again
+        index["127.0.0.1"] = None  # an OS that does not tell: as before
+        assert r.rejoin() is True and asked == again * 2
+
+
+@pytest.mark.skipif(not LINUX, reason="card numbers are read on Linux")
+def test_the_card_number_of_an_address() -> None:
+    from core.blocks.udp_receiver import _card_index
+
+    assert _card_index("127.0.0.1") == socket.if_nametoindex("lo")
+    assert _card_index("192.0.2.77") == 0  # nobody has it
+    assert _card_index("0.0.0.0") is None  # no card was named
+
+
 @pytest.mark.skipif(not LINUX, reason="IP_PKTINFO arrival card is Linux only")
 def test_join_on_every_card_and_tell_which_card_a_packet_came_in_on() -> None:
     """02 4 GAP-115: the receiving card is found by where the packets arrive, not by an

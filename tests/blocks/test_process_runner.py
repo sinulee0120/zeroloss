@@ -9,11 +9,13 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from core.blocks import process_runner
 from core.blocks.process_runner import (
     TOKEN_ENV,
     ProcessRunner,
@@ -279,3 +281,39 @@ def test_a_log_by_pipe_reaches_the_file_and_the_child_never_writes_it(tmp_path: 
     assert log.read_text().splitlines() == ["True", "line 0", "line 1", "line 2"]
     r.stop()
     assert r.state is ProcState.IDLE
+
+
+def test_a_log_that_cannot_be_written_never_ends_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-280 (2026-12-25 audit): on a full disk the copier ended and closed the pipe,
+    so the pacer's next line failed and the channel's sending stopped."""
+    real, room = process_runner._copy, [False]
+
+    class Full:
+        def __init__(self, f: Any) -> None:
+            self.f = f
+
+        def write(self, b: bytes) -> int:
+            if not room[0]:
+                raise OSError(28, "No space left on device")
+            return int(self.f.write(b))
+
+        def flush(self) -> None:
+            self.f.flush()
+
+    monkeypatch.setattr(process_runner, "_copy", lambda src, log: real(src, Full(log)))  # type: ignore[arg-type]
+    code = "import time\nwhile True: print('line', flush=True); time.sleep(0.02)"
+    log = tmp_path / "child.log"
+    r = ProcessRunner("full", [PY, "-c", code], tmp_path, log, log_by_pipe=True)
+    r.start()
+    try:
+        time.sleep(1.0)
+        assert r.poll() is ProcState.RUNNING
+        room[0] = True  # space again: the log goes on
+        deadline = time.monotonic() + 5
+        while not log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert "line" in log.read_text()
+    finally:
+        r.stop()

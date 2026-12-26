@@ -144,8 +144,11 @@
      "Same subnet"
     ],
     "lock": false,
-    "help": "Who may open the results web page.",
-    "available": "comes in a later build",
+    "help": "Who may open the results web page (reports, Live view): this PC only, or also the PCs and phones on its networks.",
+    "available": true,
+    "unavailable_choices": {
+     "Off": "Help and Live view use this page. Choose This PC only to keep it to this PC."
+    },
     "group": "Faults & operation"
    }
   },

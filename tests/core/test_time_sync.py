@@ -96,6 +96,20 @@ def test_written_down_before_it_is_turned_off(tmp_path: Path) -> None:
     assert refused.hold() and not (tmp_path / "held.json").exists()
 
 
+def test_without_a_record_it_is_not_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GAP-298: a full disk left an empty record: the next test's hold said "held"."""
+
+    def full(self: Path, text: str, *a: object, **k: object) -> int:
+        self.touch()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full)
+    t = Timedate()
+    g = guard(tmp_path, t)
+    for _ in range(2):
+        assert "cannot keep the record" in str(g.hold()) and t.ntp
+
+
 def test_a_slow_turn_off_that_did_happen_is_still_held(tmp_path: Path) -> None:
     """GAP-257: set-ntp false ran past the time limit (rc 1) on a busy PC while timedated
     still turned NTP off; the record stays, so release turns it on again."""

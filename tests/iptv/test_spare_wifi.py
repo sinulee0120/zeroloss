@@ -70,6 +70,25 @@ def test_a_card_that_failed_stays_written_down(tmp_path: Path) -> None:
     assert gone.restore_all() == {"wlx1": 'Cannot find device "wlx1"'} and gone.held() == []
 
 
+def test_a_full_disk_never_forgets_a_card_that_is_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-298: the record was emptied first and then not written: the card stayed down."""
+    custody = tmp_path / "spare-wifi.json"
+    guard = SpareWifi(custody, lambda argv: (0, ""), platform="linux")
+    guard.off(["wlo1"])
+    real = Path.write_text
+
+    def full(self: Path, text: str, *a: Any, **k: Any) -> int:
+        real(self, "", *a, **k)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full)
+    assert "cannot keep the record" in guard.off(["wlx1"])["wlx1"]
+    assert guard.held() == ["wlo1"]
+    assert guard.restore_all() == {"wlo1": "on"} and guard.held() == []
+
+
 def _recorder(calls: list[list[str]]) -> Any:
     def run(argv: list[str]) -> tuple[int, str]:
         calls.append(argv)

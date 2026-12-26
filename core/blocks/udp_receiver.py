@@ -28,6 +28,8 @@ import sys
 import time
 from dataclasses import dataclass
 
+from core.blocks.link_monitor import nic_of
+
 DEFAULT_RCVBUF_BYTES = 16 * 1024 * 1024
 MAX_DATAGRAM = 65535
 _LINUX = sys.platform.startswith("linux")
@@ -47,6 +49,19 @@ def clock_ns() -> int:
     Controller PC: Windows' monotonic clock is GetTickCount64 and moves in 15.6 ms steps,
     so a Windows receiver's jitter and delay variation came in 15.6 ms steps)."""
     return time.time_ns() if _LINUX else time.perf_counter_ns()
+
+
+def _card_index(ip: str) -> int | None:
+    """The number of the network card that has this address now. 0: none has it; None: not
+    known (another OS, no address named). A card made anew has a new number: its groups are
+    gone with the old one (a USB card moved to another port, 2026-10-17)."""
+    if not _LINUX or ip == "0.0.0.0":
+        return None
+    nic = nic_of(ip)
+    try:
+        return socket.if_nametoindex(nic) if nic else 0
+    except OSError:  # it went between the two reads
+        return 0
 
 
 @dataclass(frozen=True)
@@ -72,6 +87,7 @@ class UdpReceiver:
         self.group: str | None = None
         self.interface_ip = interface_ip
         self.join_on = list(join_on or [])
+        self._joined_on: dict[str, int | None] = {}  # card address -> its card's number then
         self.arrival_card = arrival_card and _LINUX
         self.rcvbuf_requested = rcvbuf_bytes
         self.kernel_timestamps = False
@@ -117,17 +133,25 @@ class UdpReceiver:
             raise RuntimeError(f"already joined {self.group}; leave() first")
         for card in self.join_on or [self.interface_ip]:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, self._mreq(group, card))
+            self._joined_on[card] = _card_index(card)
         self.group = group
 
-    def rejoin(self) -> str | None:
-        """Join the group again on the same card address (2026-10-17: a USB Wi-Fi card
-        was moved to another port; its membership went with the old card and nothing
-        came any more). None = joined; else why not (the card has no address yet)."""
+    def rejoin(self) -> bool | str:
+        """Join the group again when another card has the card's address now (2026-10-17: a
+        USB Wi-Fi card was moved to another port; its membership went with the old card and
+        nothing came any more). True: joined. False: the card it joined on is still there,
+        and so is its membership: nothing is sent, as from a set-top box, so a router that
+        forgot this receiver is seen (GAP-134, GAP-315). Else why not (the card is away or
+        has no address yet; its membership is kept for when it is back)."""
         sock = self._require_open()
-        if self.group is None:
-            return None
-        for card in self.join_on or [self.interface_ip]:
-            mreq = self._mreq(self.group, card)
+        joined = False
+        for card in (self.join_on or [self.interface_ip]) if self.group else []:
+            now = _card_index(card)
+            if now == 0:
+                return f"{card}: no network card has this address"
+            if now is not None and now == self._joined_on.get(card):
+                continue
+            mreq = self._mreq(str(self.group), card)
             with contextlib.suppress(OSError):  # it went with the old card
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
             try:
@@ -135,7 +159,8 @@ class UdpReceiver:
             except OSError as e:
                 if e.errno != errno.EADDRINUSE:
                     return f"{card}: {e.strerror or e}"
-        return None
+            self._joined_on[card], joined = now, True
+        return joined
 
     def leave(self) -> None:
         sock = self._require_open()

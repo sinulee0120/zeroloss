@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from agent.deployer.update_hold import UpdateHold
 from agent.deployer.win_update_pause import END, START, WindowsUpdatePause
@@ -75,3 +78,40 @@ def test_a_registry_that_refuses_is_said(tmp_path: Path) -> None:
     h = hold(tmp_path, NoRights())
     h.seen("RUNNING", now=0.0)
     assert not h.held and h.error is not None and "Access is denied" in h.error
+
+
+def test_a_full_disk_pauses_nothing_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-298: the note was left empty: "held", with Windows Update running."""
+    real, disk = Path.write_text, {"full": True}
+
+    def write(self: Path, text: str, *a: Any, **k: Any) -> int:
+        n = real(self, "" if disk["full"] else text, *a, **k)
+        if disk["full"]:
+            raise OSError(28, "No space left on device")
+        return n
+
+    monkeypatch.setattr(Path, "write_text", write)
+    reg = Reg()
+    h = hold(tmp_path, reg)
+    h.seen("RUNNING", now=0.0)
+    assert not h.held and reg.values == {} and "No space left" in str(h.error)
+    disk["full"] = False
+    h.seen("RUNNING", now=1.0)
+    assert h.held and END[0] in reg.values
+
+
+def test_a_registry_that_refuses_half_way_leaves_no_pause(tmp_path: Path) -> None:
+    """GAP-298: the values set before the refusal looked like the person's own pause: left
+    for good, and Windows Update stayed paused for 210 h."""
+
+    class Half(Reg):
+        def set(self, values: dict[str, str]) -> None:
+            self.values[END[0]] = values[END[0]]
+            raise PermissionError("Access is denied")
+
+    reg = Half()
+    h = hold(tmp_path, reg)
+    h.seen("RUNNING", now=0.0)
+    assert not h.held and reg.values == {}

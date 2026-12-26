@@ -378,11 +378,15 @@ function chs(c){return c?" CH"+c:"";}
 function vcell(v,bad,color){if(v===null||v===undefined||(typeof v==="number"&&isNaN(v)))return "<td title='not measured or not for this case'>—</td>";
  if(typeof v!=="number")return "<td>"+esc(String(v))+"</td>";
  return "<td"+(bad&&v>0?lossStyle(color):"")+">"+num2(v)+"</td>";}
+/* GAP-306: the values of every box shown, in the module's order: the first box alone can be
+   grey (no values) or a wired receiver's (no signal) */
+function unite(boxes){var out=[];boxes.forEach(function(c){var at=0;(c.values||[]).forEach(function(v){
+ var i=out.map(function(x){return x.key;}).indexOf(v.key);if(i<0){out.splice(at,0,v);at+=1;}else at=i+1;});});return out;}
 function troubleList(){var out=[];devs().forEach(function(d){d.cells.filter(inRange).forEach(function(c){
   out.push([c.t0,d,c]);});});
  if(!out.length)return "<tr><td>No box in this range.</td></tr>";
  out.sort(function(a,b){return a[0]-b[0];});
- var first=(out[0][2].values||[]),cols=first.filter(function(v){return SEQ.indexOf(v.key)<0;}),
+ var first=unite(out.map(function(x){return x[2];})),cols=first.filter(function(v){return SEQ.indexOf(v.key)<0;}),
   hasSeq=first.some(function(v){return SEQ.indexOf(v.key)>=0;});
  if(!first.length){cols=[{key:"_lost",label:"Lost",unit:"",bad:true},{key:"_jm",label:"Jitter max",unit:"ms"},
   {key:"_ja",label:"Jitter avg",unit:"ms"},{key:"_br",label:"Bitrate avg",unit:"Mbps"}];}

@@ -20,21 +20,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.blocks.link_monitor import Link, LinkWatch, Wifi, moved
 from core.blocks.tablets import TabletError, Tablets, width_from_rate
 from core.events.bus import Event, EventBus, Level, utc_now
+from core.node import link_event
 from core.records.recorder import Recorder
 from modules.iptv import record_keys as k
 from modules.iptv.receiver.analyzer import PDV_WINDOW_S
-from modules.iptv.receiver.evidence import MIN_GAP_S, PER_HOUR, trouble
+from modules.iptv.receiver.evidence import MIN_GAP_S, PER_HOUR, only_reordered, trouble
 from modules.iptv.receiver.session import RECENT_1S
 from modules.iptv.sender.prime import prime_payload, stop_payload
 from modules.iptv.summary_rules import make_summarizer, shape
+from modules.iptv.warmup import CLEAN_SECONDS, JOIN_WAIT_S, START_MAX_S
 
 PULL_EVERY_S = 1.0
 APP_WAIT_S = 20.0  # a just started app opens its API within a few seconds
 SETTLED_OK_S = 2  # 05 2.1-2: playback "ok" this many seconds in a row ends warm-up
 SETTLE_MAX_S = 5  # ... or this long after the picture began, whatever it shows
 FRONT_EVERY_S = 10  # how often the app is asked whether its screen is in front (TAB-016)
+FRONT_SOON_S = 5  # ... and at once after this long in warm-up without a picture (GAP-304)
 APP_RESTART_EVERY_S = 30.0  # 09 TAB-003: a stopped app is started again at most this often
 APP_KEYS_DROPPED = ("type", "seq", "e")  # the app's own numbering; ours starts at measuring
 # iptv R-25: the tablet's receive counters (hd nd ne ue ub, as on a PC) read through adb
@@ -73,6 +77,7 @@ class TabletConfig:
     cell_s: int = 300
     play: bool = True  # S-49
     buffer_ms: int = 1000  # S-25 or this tablet's own (02 plan devices.receivers[].buffer_ms)
+    warmup_max_s: float = START_MAX_S  # S-28
     # 2026-11-26 (a router without IGMP proxy): the app primes {sender_ip, p, q} from its
     # receive port and gets the channel as unicast through the NAT (iptv 4.5); None = multicast
     prime: dict[str, Any] | None = None
@@ -90,6 +95,17 @@ class HeldWifi:
 
     def __repr__(self) -> str:  # never the password in a log
         return f"HeldWifi({self.ssid!r}, {self.security!r})"
+
+
+@dataclass
+class _Shot:
+    """One recording of the tablet's screen (F23)."""
+
+    e: int
+    why: list[str]
+    order: bool  # its packets only came out of order: never in a loss's place (GAP-296)
+    recording: bool = True
+    loss: tuple[int, list[str]] | None = None  # the loss that came while it recorded
 
 
 class TabletReceiver:
@@ -129,6 +145,10 @@ class TabletReceiver:
         self._ticks = 0
         self._ok_run = 0  # warm-up: seconds of playback "ok" in a row
         self._showing_s = 0  # warm-up: seconds since the player showed a picture
+        # GAP-304: of this warm-up, all its seconds, those with the channel and no picture,
+        # and the last ones in a row with the channel and nothing lost
+        self._warm_s = self._dark_s = self._clean_s = 0
+        self._told_dark = False  # TAB-015/016 for no picture is open
         self._rewarm = False  # TAB-003: the app runs again, its first seconds are a new join
         self._down = False  # TAB-003 said, until the app runs again
         self._restart_failed = False  # TAB-003: a failed restart said once
@@ -138,10 +158,18 @@ class TabletReceiver:
         self._counted: dict[str, int] | None = None  # the last read, cumulative
         self._rise: dict[str, int] = {}  # risen since, not yet on a second
         self._wifi: dict[str, Any] = {}  # wst / wbw, put on every second until read again
+        self._ap: str | None = None  # the access point it is on, read with them
+        self._spot: dict[str, Any] = {}  # the app's last channel and band
+        self._gone = False  # off the Wi-Fi in its last second
+        self._links = LinkWatch()  # NET-015/016/017, by the rule of a PC's card
         self._off: str | None = None  # the network Android moved it to (TAB-019), said once
-        self._shots: list[float] = []  # when screenshots were taken (F23 limits)
+        # when the screen was taken, and only for packets out of order (F23 limits)
+        self._shots: list[tuple[float, bool]] = []
         self._shot_bytes = 0
-        self._shooting = False
+        self._order_bytes = 0  # of these, for packets only out of order
+        self._shooting: list[_Shot] = []  # under way: recording, then its picture
+        self._shot_lock = threading.Lock()
+        self._draw_lock = threading.Lock()  # one picture at a time
         self._recent: list[dict[str, Any]] = []  # the last seconds, for a capture's "why"
 
     # ---------------------------------------------------------------- start / stop
@@ -161,7 +189,7 @@ class TabletReceiver:
         c = self.cfg
         self.tablets.start_app(c.serial)
         self._wait_app()
-        self.tablets.call(c.serial, "POST", "/v1/receiver/start", self._start_params())
+        self.tablets.start_receiving(c.serial, self._start_params())
         status = self.tablets.call(c.serial, "GET", "/v1/records?after=999999999")
         self._after = int(status.get("last_seq") or 0)
 
@@ -181,6 +209,9 @@ class TabletReceiver:
             # so the stop never came to it)
             self._put_back()
             raise _start_error(c, e) from e
+        except Exception:  # not the tablet's own error: put back all the same (GAP-290)
+            self._put_back()
+            raise
         try:
             self._uids = self.tablets.app_uids(c.serial)
         except TabletError:
@@ -223,9 +254,13 @@ class TabletReceiver:
                         f"if it leaves, {again}")  # fmt: skip
 
     def _put_back(self) -> None:
-        for step in (self._resume_scans, self._release_wifi):
+        """A failed start: the app may have heard it, its answer lost (GAP-300)."""
+        for step in (self._stop_receiving, self._resume_scans, self._release_wifi):
             with contextlib.suppress(TabletError):  # Reset All tries again
                 step()
+
+    def _stop_receiving(self) -> None:
+        self.tablets.stop_receiving(self.cfg.serial)
 
     def _release_wifi(self) -> None:
         for r in self.tablets.release_wifi(self.cfg.serial):
@@ -266,24 +301,37 @@ class TabletReceiver:
         if self._thread is not None:
             self._thread.join(timeout=10)
         try:
-            self._pull()  # the last seconds the app closed
-            self.tablets.call(self.cfg.serial, "POST", "/v1/receiver/stop")
-        except _AppStartedAgain:
-            # 2026-12-11 review: Android had started the app anew and the restart waits up
-            # to APP_RESTART_EVERY_S; this ended the stop, so the last summaries were not
-            # kept and the Wi-Fi hold and the paused scans were left for Reset All. Its
-            # last seconds are not this run's numbering: the app is only told to stop
-            with contextlib.suppress(TabletError):
-                self.tablets.call(self.cfg.serial, "POST", "/v1/receiver/stop")
-        except TabletError as e:
-            self._event("ZL-TAB-017", "warn", f"{self.cfg.device}: stop on the tablet: {e.why}")
-        self._resume_scans()
-        self._release_wifi()
-        with self._lock:
-            self.summaries += [self._shape(p) for p in self._summarizer.flush()]
-        if self._recorder is not None:
-            self._recorder.close("stop")
-        self.state = "IDLE"
+            self._last_seconds()
+            try:  # always, also after an answer that was lost (GAP-300)
+                self._stop_receiving()
+            except TabletError as e:
+                self._event("ZL-TAB-017", "warn", f"{self.cfg.device}: stop on the tablet: "
+                            f"{e.why}; Reset All tells it again")  # fmt: skip
+            self._resume_scans()
+            self._release_wifi()
+            with self._lock:
+                self.summaries += [self._shape(p) for p in self._summarizer.flush()]
+            if self._recorder is not None:
+                self._recorder.close("stop")
+        finally:
+            self.state = "IDLE"
+
+    def _last_seconds(self) -> None:
+        """What the app closed since the last pull."""
+        if self.state == "FAULT":
+            return  # its records ended with the fault
+        try:
+            self._pull()
+        except (_AppStartedAgain, TabletError):
+            # 2026-12-11 review: Android had started the app anew: its last seconds are not
+            # this run's numbering. Not answering: the stop, next, says it
+            pass
+        except OSError as e:  # GAP-290: a full disk (09 RCV-009)
+            self._event("ZL-RCV-009", "error",
+                        f"{self.cfg.device}: the last seconds were not written: {e}")  # fmt: skip
+        except Exception as e:
+            self._event("ZL-RCV-018", "error",
+                        f"{self.cfg.device}: the last seconds were not kept: {e!r}")  # fmt: skip
 
     def take_summaries(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -330,7 +378,8 @@ class TabletReceiver:
             if self._ticks % WIFI_EVERY_S == 0:
                 self._read_wifi()
             self._ticks += 1
-            if self.cfg.play and self._ticks % FRONT_EVERY_S == 0:
+            soon = self._dark_s >= FRONT_SOON_S
+            if self.cfg.play and (soon or self._ticks % FRONT_EVERY_S == 0):
                 self._keep_in_front()
 
     def _app_gone(self, e: TabletError) -> bool:
@@ -360,7 +409,7 @@ class TabletReceiver:
         try:
             self._start_receiving()
             if self._halt.is_set():  # Stop came while it started: the app stops too
-                self.tablets.call(c.serial, "POST", "/v1/receiver/stop")
+                self._stop_receiving()
                 return
         except TabletError as e:
             if not self._restart_failed and not self._halt.is_set():
@@ -375,6 +424,7 @@ class TabletReceiver:
         self._down = self._restart_failed = False
         self._rewarm = True
         self._ok_run = self._showing_s = 0
+        self._warm_s = self._dark_s = self._clean_s = 0
         self._event("ZL-INFO", "info", f"{c.device}: the app runs again, receiving CH{c.ch}",
                     clears=["ZL-TAB-003", "ZL-TAB-001"])  # fmt: skip
 
@@ -413,7 +463,7 @@ class TabletReceiver:
                 self._rise = {}
             self._take(r)
 
-    def _read_wifi(self) -> None:
+    def _read_wifi(self, just_moved: bool = False) -> None:
         """2026-10-24 user ("11ax로 붙었는지 bandwidth는 80Mhz인지 … 정보가 하나도 없네")."""
         try:
             got = self.tablets.wifi_status(self.cfg.serial)
@@ -422,7 +472,38 @@ class TabletReceiver:
         width = width_from_rate(got.get("std"), got.get("rx_mbps"))
         self._wifi = {key: v for key, v in ((k.WIFI_STD, got.get("std")), (k.WIFI_BW, width))
                       if v is not None}  # fmt: skip
-        self._watch_wifi(got.get("ssid"))
+        self._ap = got.get("bssid") or self._ap
+        if got.get("ssid") or not just_moved:  # off the air while it moves: the next read's
+            self._watch_wifi(got.get("ssid"))
+
+    def _watch_spot(self, r: dict[str, Any]) -> None:
+        """NET-015/016/017 for a tablet (05 1.9, GAP-307, 311): the app marked the second in
+        which it was on another channel and nobody read the mark. The channel and band are in
+        each of its seconds, and in none while it is off the Wi-Fi; the access point is read
+        every 10 s, and at once when they moved or came back. The width is worked out from
+        the rate (80 and 160 MHz can look alike): it is only told along with a move."""
+        r.pop(k.WIFI_CH_CHANGED, None)  # the app's own mark; one rule for tablets and PCs
+        now = {"channel": r.get(k.WIFI_CH), "band": r.get(k.WIFI_BAND)}
+        on = now["channel"] is not None
+        if on:
+            if self._gone or moved(self._spot, now, *now):
+                self._read_wifi(just_moved=True)
+            self._spot = now  # kept while off the air: compared with when it is back (GAP-133)
+        self._gone = not on and bool(self._spot)
+        if self._off is not None or not self._spot:
+            return  # on another network, TAB-019 says so: not a move of the router's
+        wifi = Wifi(bssid=self._ap, width_mhz=self._wifi.get(k.WIFI_BW), rssi_dbm=r.get(k.RSSI_DBM),
+                    rx_mbps=r.get(k.WIFI_MBPS), **now) if on else None  # fmt: skip
+        link = Link("Wi-Fi", None, on, None, None, None, wireless=True, wifi=wifi)
+        for c in self._links.update([link]):
+            if c.kind in ("roam", "wifi"):
+                was = c.before.wifi if c.before else None
+                if c.kind == "wifi" and was and wifi and not moved(vars(was), vars(wifi), *now):
+                    continue  # the width alone
+                r[k.WIFI_BSSID_CHANGED if c.kind == "roam" else k.WIFI_CH_CHANGED] = 1
+            e = link_event(c)
+            self.bus.publish(Event(e.code, e.level, f"{self.cfg.device}: {e.text}", data={
+                **e.data, "module": "iptv", "device": self.cfg.device}))  # fmt: skip
 
     def _watch_wifi(self, on: str | None) -> None:
         """TAB-019: off the held network is said once, and it is joined again when ZeroLoss
@@ -488,21 +569,18 @@ class TabletReceiver:
         two seconds in a row, at the latest 5 s after the picture began). 2026-10-24: both
         tablets' first 3-4 s were the player filling its buffer ("freeze") and coloured
         the first cell as a playback problem."""
+        self._watch_spot(r)
+        if not self.measuring or self._rewarm:
+            if not self._warmed_up(r):
+                return
+            self._dark_s = 0
         if not self.measuring:
-            if int(r.get(k.RECEIVED, 0) or 0) <= 0 or not r.get(k.PAT_SEEN):
-                return
-            if self.cfg.play and not self._settled(r.get(k.PLAYBACK)):
-                return
             self.measuring = True
             c = self.cfg
             header = {"ch": c.ch, "group": f"{c.group}:{c.port}", "serial": c.serial}
             self._recorder = Recorder(self.records_dir, c.run_id, c.device, c.build, header)
             self._event("ZL-INFO", "info", f"{self.cfg.device}: warm-up done, measuring")
         if self._rewarm:  # TAB-003: a new join after the app was started again
-            if int(r.get(k.RECEIVED, 0) or 0) <= 0 or not r.get(k.PAT_SEEN):
-                return
-            if self.cfg.play and not self._settled(r.get(k.PLAYBACK)):
-                return
             self._rewarm = False
             down = 0
             if self._took_at is not None:  # the seconds it was down: no data, not squeezed out
@@ -511,6 +589,10 @@ class TabletReceiver:
             self._event("ZL-INFO", "info", f"{self.cfg.device}: warm-up done again, measuring")
             if down:  # its cell is grey for them (05 5.3 "보고 누락")
                 r = {**r, k.DOWN_S: down}
+        if self._told_dark and r.get(k.PLAYBACK) not in (None, "none"):
+            self._told_dark = False
+            self._event("ZL-INFO", "info", f"{self.cfg.device}: the picture is there now",
+                        clears=["ZL-TAB-015", "ZL-TAB-016"])  # fmt: skip
         rec = {key: v for key, v in r.items() if key not in APP_KEYS_DROPPED}
         rec = {"e": self._e, **self._wifi, **rec}
         if int(rec.get(k.WIFI_SCANS) or 0) and int(rec.get(k.LOST) or 0):  # R-25
@@ -533,20 +615,47 @@ class TabletReceiver:
     def _screenshot(self, e: int, why: list[str]) -> None:
         """The tablet's screen for this second's trouble (F23), off the pull thread: one at
         a time, at most one a minute and ``PER_HOUR`` an hour, ``SCREEN_BUDGET_MB`` a test.
-        Written beside its records as the PCs' evidence, so the report shows it."""
+        Written beside its records as the PCs' evidence, so the report shows it. Packets
+        only out of order never take a loss's place, as on a PC (GAP-296)."""
+        order = only_reordered(why)
         now = time.monotonic()
-        self._shots = [t for t in self._shots if now - t < 3600]
-        if (self._shooting or len(self._shots) >= PER_HOUR
-                or (self._shots and now - self._shots[-1] < MIN_GAP_S)
-                or self._shot_bytes >= SCREEN_BUDGET_MB * 1024 * 1024):  # fmt: skip
-            return
-        self._shots.append(now)
-        self._shooting = True
-        threading.Thread(target=self._shoot, args=(e, why), daemon=True,
+        with self._shot_lock:
+            self._shots = [x for x in self._shots if now - x[0] < 3600]
+            counted = [t for t, was_order in self._shots if order or not was_order]
+            if (len(counted) >= PER_HOUR or (counted and now - counted[-1] < MIN_GAP_S)
+                    or self._shot_bytes >= SCREEN_BUDGET_MB << 20
+                    or (order and self._order_bytes >= SCREEN_BUDGET_MB << 19)
+                    or any(order or not x.order for x in self._shooting)):  # fmt: skip
+                return
+            self._shots.append((now, order))
+            same = next((x for x in self._shooting if x.recording), None)
+            if same is not None:  # the loss that came with them: it is on that video
+                same.loss, same.order = (e, why), False
+                return
+            shot = _Shot(e, why, order)
+            self._shooting.append(shot)
+        threading.Thread(target=self._shoot, args=(shot,), daemon=True,
                          name=f"iptv-{self.cfg.device}-screen").start()  # fmt: skip
 
-    def _shoot(self, e: int, why: list[str]) -> None:
-        c = self.cfg
+    def _shot_size(self, shot: _Shot, f: Path) -> None:
+        size = f.stat().st_size
+        with self._shot_lock:
+            self._shot_bytes += size
+            self._order_bytes += size if shot.order else 0
+
+    def _recorded(self, shot: _Shot, info: dict[str, Any]) -> int:
+        """The recording is over. A loss that came during it is what the picture shows, that
+        many seconds later (as long as the video has them)."""
+        with self._shot_lock:
+            shot.recording = False
+        if shot.loss is None:
+            return 0
+        late = shot.loss[0] - shot.e
+        info["why"] = [*info["why"], *(f"{w} ({late} s later)" for w in shot.loss[1])]
+        return min(late, RECORD_AFTER_S - 2)
+
+    def _shoot(self, shot: _Shot) -> None:
+        c, e, why = self.cfg, shot.e, shot.why
         stem = f"{c.run_id}_ev_e{e:06d}_ch{c.ch}"  # as the PCs' (records index)
         mp4, jpg = (self.records_dir / f"{stem}{x}" for x in (".mp4", ".jpg"))
         info: dict[str, Any] = {"e": e, "ch": c.ch, "why": why, "packets": None, "pcap": None,
@@ -556,17 +665,22 @@ class TabletReceiver:
         try:
             self.records_dir.mkdir(parents=True, exist_ok=True)
             buffer_s = c.buffer_ms / 1000
-            self.tablets.screen_record(c.serial, mp4, math.ceil(buffer_s) + RECORD_AFTER_S)
+            try:
+                self.tablets.screen_record(c.serial, mp4, math.ceil(buffer_s) + RECORD_AFTER_S)
+            finally:
+                late = self._recorded(shot, info)
+                why = info["why"]
             info["video"] = mp4.name
-            self._shot_bytes += mp4.stat().st_size
+            self._shot_size(shot, mp4)
             # a stall in the player itself (no loss, CC or P1 that second) is on the screen
             # when it is said, so it is over before the recording starts (receiverPC
             # 2026-11-01): the grid from the start, and said so; damage in the packets shows
             # after the buffer, when the grid is timed for it
-            player_only = not any(w.split()[0] in ("lost", "CC", "TR") for w in why)
-            at_s = 0.0 if player_only else max(0.0, buffer_s - ARRIVAL_S)
+            player_only = not any(w.split()[0] in ("lost", "reordered", "CC", "TR") for w in why)
+            at_s = 0.0 if player_only else max(0.0, buffer_s - ARRIVAL_S) + late
             if self.render is not None:  # when it is on the screen, as the PCs' grid
-                drawn = self.render(mp4, jpg, at_s)
+                with self._draw_lock:
+                    drawn = self.render(mp4, jpg, at_s)
                 frozen = (drawn or {}).get("frozen") if isinstance(drawn, dict) else None
                 if frozen:  # a freeze shown: red-bordered frames, and said in words
                     held = sum(b - a for a, b in frozen)
@@ -584,25 +698,26 @@ class TabletReceiver:
                     }
                 if jpg.is_file():
                     info["picture"] = jpg.name
-                    self._shot_bytes += jpg.stat().st_size
+                    self._shot_size(shot, jpg)
         except (TabletError, OSError) as err:  # an Android without screenrecord: one frame
             png = self.records_dir / f"{stem}.png"
             try:
                 self.tablets.screenshot(c.serial, png)
                 info["picture"] = png.name
                 info["kept_less"] = f"one frame only: {err}"
-                self._shot_bytes += png.stat().st_size
+                self._shot_size(shot, png)
             except (TabletError, OSError) as err2:
                 info["kept_less"] = f"no screen picture: {err2}"
         finally:
-            self._shooting = False
+            with self._shot_lock:
+                self._shooting.remove(shot)
         # the tablet's own Wi-Fi and power lines of those minutes: they roll over in ~2 h
         # (receiverPC 2026-12-05, a tablet stall that could no longer be read)
         log = self.records_dir / f"{stem}.txt"
         try:
             self.tablets.log_slice(c.serial, log)
             info["log"] = log.name
-            self._shot_bytes += log.stat().st_size
+            self._shot_size(shot, log)
         except (TabletError, OSError) as err:
             info["log"] = None
             info["log_missing"] = str(err)
@@ -615,6 +730,43 @@ class TabletReceiver:
         with contextlib.suppress(OSError):
             (self.records_dir / f"{stem}.json").write_text(json.dumps(info), encoding="utf-8")
 
+    def _warmed_up(self, r: dict[str, Any]) -> bool:
+        """One second of a warm-up; True when measuring can begin with it."""
+        self._warm_s += 1
+        there = int(r.get(k.RECEIVED, 0) or 0) > 0 and bool(r.get(k.PAT_SEEN))
+        self._clean_s = self._clean_s + 1 if there and not int(r.get(k.LOST, 0) or 0) else 0
+        if not there:
+            return False
+        if not self.cfg.play or self._settled(r.get(k.PLAYBACK)):
+            return True
+        if self._showing_s:
+            return False  # a picture, not steady yet
+        self._dark_s += 1
+        return self._no_picture()
+
+    def _no_picture(self) -> bool:
+        """GAP-304: the channel comes and the player shows nothing until S-28 is up. At the
+        start that is the tablet's player (09 TAB-015: the Controller ends the start and
+        names the tablet), as on a PC: not while packets keep getting lost, nor before the
+        player has had a channel that came late as long as one that came in time (NET-003).
+        In a test that is on it is TAB-016. The packets are measured on in both (09).
+        R20261203-201043: a lock screen over tablet-2 was called "no video", the router's."""
+        c = self.cfg
+        if self._halt.is_set() or self._warm_s < c.warmup_max_s:
+            return False
+        if self._dark_s < c.warmup_max_s - JOIN_WAIT_S:
+            return False
+        if self.measuring:
+            self._event("ZL-TAB-016", "warn", f"{c.device}: no picture in {self._dark_s} s "
+                        "since the app was started again; measuring goes on")  # fmt: skip
+        elif self._clean_s < CLEAN_SECONDS:
+            return False
+        else:
+            self._event("ZL-TAB-015", "error", f"Player did not start on {c.device}: no "
+                        f"picture in {self._dark_s} s while the channel came")  # fmt: skip
+        self._told_dark = True
+        return True
+
     def _settled(self, pb: Any) -> bool:
         if pb not in (None, "none"):
             self._showing_s += 1  # the player has shown a picture
@@ -622,7 +774,7 @@ class TabletReceiver:
         return self._ok_run >= SETTLED_OK_S or self._showing_s > SETTLE_MAX_S
 
     def _shape(self, piece: dict[str, Any]) -> dict[str, Any]:
-        return shape(piece, None, False, playback=self.cfg.play)
+        return shape(piece, None, False, playback=self.cfg.play, bssid=self._ap)
 
     def status(self) -> dict[str, Any]:
         return {"id": self.cfg.device, "serial": self.cfg.serial, "ch": self.cfg.ch,

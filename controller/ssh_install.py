@@ -25,6 +25,7 @@ import asyncssh
 from controller.deploy import Deploy
 from controller.devices import DEPLOYER_PORT, DeviceList
 from core.events.bus import utc_now
+from core.protocol import source_pick
 from core.protocol.client import NodeClient
 from core.protocol.envelope import ZlError
 
@@ -193,9 +194,12 @@ class LinuxInstaller:
         return {"tools_missing": missing}
 
     async def _host_key(self, t: Target) -> asyncssh.SSHKey:
+        # the first contact: which card of this PC reaches it now
+        await asyncio.to_thread(source_pick.find, t.host, t.ssh_port, every_s=0)
         try:
             key = await asyncio.wait_for(
-                asyncssh.get_server_host_key(t.host, t.ssh_port), CONNECT_TIMEOUT_S
+                asyncssh.get_server_host_key(t.host, t.ssh_port, local_addr=_own_address(t)),
+                CONNECT_TIMEOUT_S,
             )
         except (OSError, asyncssh.Error, TimeoutError) as e:
             raise ZlError(
@@ -384,6 +388,13 @@ class LinuxInstaller:
             dep.close()
 
 
+def _own_address(t: Target) -> tuple[str, int] | tuple[()]:
+    """This PC's address that reaches ``t`` (GAP-319: a PC on the router WAN side is reached
+    from the test card's address only); () = not given: the plain way."""
+    source = source_pick.source_for(t.host)
+    return (source, 0) if source else ()
+
+
 async def _login(t: Target, key: asyncssh.SSHKey) -> asyncssh.SSHClientConnection:
     """SSH with the password, the host key already checked (install and removal)."""
     try:
@@ -391,6 +402,7 @@ async def _login(t: Target, key: asyncssh.SSHKey) -> asyncssh.SSHClientConnectio
             asyncssh.connect(
                 t.host,
                 t.ssh_port,
+                local_addr=_own_address(t),
                 username=t.user,
                 password=t.password,
                 known_hosts=([key], [], []),

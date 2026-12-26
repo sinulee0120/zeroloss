@@ -81,7 +81,7 @@
 
 | 보이는 것 | 먼저 (버튼) | 손으로 |
 |---|---|---|
-| 송신 PC가 ○ (Cannot reach) — 이 PC에서 10.0.0.x로 가는 길이 없음 | Action Required의 **[Add the route]** → Windows가 물으면 [예] | 관리자 명령 프롬프트에서 `route add 10.0.0.0 mask 255.255.255.0 192.168.45.1` (끝의 주소 = 이 PC 랜카드의 공유기 주소). 재부팅하면 다시 해야 합니다 |
+| 송신 PC가 ○ (Cannot reach)이고 Action Required에 [Add the route]가 나옴 — 이 PC 랜카드에 예전 공유기로 가는 경로가 남아 있음 | Action Required의 **[Add the route]** → Windows가 물으면 [예] (창이 안 보이면 작업 표시줄에서 깜박이는 방패를 누르기) | 관리자 명령 프롬프트에서 `route delete 10.0.0.0` (송신 PC 주소가 100.64.0.x면 `route delete 100.64.0.0`). 또는 이 PC를 다시 켜기 |
 | "… has build …" (PC마다 버전이 다름) | **[Update PCs]** | 그 PC로 키트의 `packages` 폴더 .deb 파일을 옮겨, 그 폴더의 터미널에서 `sudo apt install ./zeroloss-agent_*.deb` |
 | 랜카드 속도가 원래대로 안 돌아옴 (Action Required "Put a card setting back by hand") | 손으로 고친 뒤 **[Fixed, check again]** (그냥 계속하려면 [Continue anyway]) | Windows: 장치 관리자 → 네트워크 어댑터 → 그 카드 → 고급 → 속도 및 이중 = **자동 협상**. 리눅스: `sudo ethtool -s 카드이름 autoneg on`. 또는 그 랜선을 뽑았다 다시 꽂기 |
 | Wi-Fi가 원래 망으로 안 돌아옴 (같은 창) | 손으로 고친 뒤 **[Fixed, check again]** | 그 PC 화면 오른쪽 위 Wi-Fi 메뉴에서 원래 망을 고르기 (또는 `nmcli connection up id 원래망이름`) |

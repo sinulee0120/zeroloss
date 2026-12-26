@@ -99,6 +99,26 @@ def test_access_and_traffic_during_a_test(web: tuple[ResultsWeb, dict[str, Any]]
     assert w.traffic.take("R2") == {"requests": 0, "bytes": 0}  # taken once, for its report
 
 
+def test_the_page_can_be_kept_to_this_pc_from_the_screen(tmp_path: Path) -> None:
+    """GAP-312: S-44 worked but was grey on the screen. "This PC only" holds at once, with
+    no restart. Off would also shut Help and Live view (the same page): grey, with why."""
+    svc = ControllerService(tmp_path / "ctl", tmp_path / "rep", REPO / "modules",
+                            host="127.0.0.1", port=0, local_port=0, web_port=0)  # fmt: skip
+    item = svc.settings_schema["S-44"]
+    assert item["available"] is True and list(item["unavailable_choices"]) == ["Off"]
+    assert "Help" in item["unavailable_choices"]["Off"]
+    try:
+        svc.start()
+        assert svc.web is not None
+        nets = ["192.168.1.10/255.255.255.0"]
+        assert allowed("192.168.1.20", svc.web._access(), nets)
+        svc.setup.update({"settings": {"S-44": "This PC only"}})
+        assert not allowed("192.168.1.20", svc.web._access(), nets)
+        assert get(svc.web.port, "/")[0] == 200  # Help and Live view here go on
+    finally:
+        svc.stop()
+
+
 def test_web_opens_once_the_busy_port_is_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

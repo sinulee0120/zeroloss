@@ -63,6 +63,34 @@ def test_apart_losses_are_not_together(tmp_path: Path) -> None:
     assert "R-05" not in [f["rule"] for f in s["analysis"]]
 
 
+def test_a_fact_that_is_no_cause_has_a_place_of_its_own(tmp_path: Path) -> None:
+    """GAP-324 (2026-12-26 user): the signals of two receivers kept jumping for 4 minutes and
+    all bad seconds came then. The report tells it under a heading of its own, never in the
+    table of causes; without such a fact the heading is not there."""
+    d = run_folder(tmp_path, lost_b_at=350)
+    reanalyze(d, REPO / "modules")
+    page = (d / "report.html").read_text(encoding="utf-8")
+    s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+    assert s["analysis_notes"] == [] and "Also seen" not in page
+
+    for dev, ch in (("a", 1), ("b", 2)):
+        rows = [{"type": "s", "e": e, "ch": ch, "rx": 3300, "dlo": -7.0,
+                 "lost": 40 if dev == "a" and e in (620, 650, 690, 720, 760) else 0, "dhi": -2.0,
+                 "rssi": -32 if 600 <= e < 780 and e // 10 % 2 else -36}
+                for e in range(3600)]  # fmt: skip
+        (d / "raw" / dev / f"{d.name}_h000.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    assert reanalyze(d, REPO / "modules") is True
+    s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+    (note,) = s["analysis_notes"]
+    assert note["rule"] == "R-33" and "R-33" not in {f["rule"] for f in s["analysis"]}
+    assert s["verdict"] == "FAIL" and s["verdict_details"] == ["2 red cell(s)"]
+    page = (d / "report.html").read_text(encoding="utf-8")
+    causes, facts = page.split("<h2>Also seen (a fact, not a cause)</h2>")
+    assert "Possible causes" in causes and "R-33" not in causes.split("<h2>Possible causes</h2>")[1]
+    assert "a 5 of its 5" in facts and "does not clear the router" in facts
+    assert (d / "report.pdf").read_bytes().startswith(b"%PDF-1.4")
+
+
 def test_nothing_to_do_without_records_or_report(tmp_path: Path) -> None:
     d = run_folder(tmp_path, lost_b_at=300)
     for f in (d / "raw").rglob("*.jsonl"):

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 ELAPSED = "e"
 CHANNEL = "ch"
 RECEIVED = "rx"
@@ -50,6 +53,11 @@ NIC_ERRORS = "ne"
 UDP_IN_ERRORS = "ue"  # host-wide: shown, never judged
 UDP_RCVBUF_ERRORS = "ub"
 UDP_NO_PORTS = "unp"
+# 20 GAP-321, a PC with two cards on the router: packets of this second that came in by
+# another card than the one under test (written when it can be told, even 0), and of reo
+# those out of order because the stream moved between the cards (node-made, iptv R-32)
+OTHER_CARD = "oc"
+OTHER_CARD_REORDERED = "ocr"
 M2U_MULTICAST = "fm"  # the stream's frames to the multicast MAC (Wi-Fi card)
 M2U_UNICAST = "fu"  # ... to this PC's own MAC: the router converted them (M2U)
 STATION_RETRIES = "wr"  # AP-side counters at the 10 s full read (05 1.9), over wsd s
@@ -75,3 +83,9 @@ ZAP_LEAVE_NOT_PROCESSED = "zlp"
 ZAP_TOTAL_MS = "zt"
 ZAP_JOIN_MS = "zj"
 ZAP_PLAY_MS = "zp"
+
+
+def router_reordered(rec: Mapping[str, Any]) -> int:
+    """Packets out of order that the router answers for (R-30): without those of a stream
+    that moved between two cards of the receiving PC (R-32)."""
+    return int(rec.get(REORDERED) or 0) - int(rec.get(OTHER_CARD_REORDERED) or 0)

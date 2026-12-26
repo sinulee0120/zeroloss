@@ -72,7 +72,7 @@
   },
   "human.wifi.check": {
    "what": "Check the router's Wi-Fi",
-   "how": "That PC lost the router's Wi-Fi and has not come back. Check that the router's Wi-Fi is on and the PC is in range; it reconnects by itself.",
+   "how": "That receiver lost the router's Wi-Fi and has not come back. Check that the router's Wi-Fi is on and the receiver is in range; it reconnects by itself.",
    "repeat": "every",
    "grace_s": 15,
    "opened_by": {}
@@ -81,11 +81,12 @@
    "what": "Make the test report again",
    "how": "Press Retry report. The test's data is kept; ZeroLoss makes the report from it again. If it fails again, check that the Reports folder has free space and is not open in another program.",
    "repeat": "every",
+   "adds_choices": true,
    "opened_by": {"ZL-CTL-007": true}
   },
   "human.pc.add_wan_route": {
    "what": "Let this PC reach the WAN-side PC",
-   "how": "Press Add the route and answer Yes in the Windows question. ZeroLoss sends the router WAN side (10.0.0.0/24) through the router of this PC's test card. It is gone after a restart.",
+   "how": "This PC's test card still sends the router WAN side to an earlier router. Press Add the route and answer Yes in the Windows question (it may wait as a flashing shield in the taskbar): ZeroLoss sends it through the router that is plugged in now.",
    "repeat": "every",
    "opened_by": {"ZL-NET-023": true}
   },

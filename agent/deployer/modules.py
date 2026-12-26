@@ -71,6 +71,9 @@ class Agent:
     def health(self, timeout_s: float = 2.0) -> dict[str, Any] | None:  # None: no answer
         raise NotImplementedError
 
+    def tell(self, news: dict[str, Any]) -> bool:  # to the user, by the node; False: not now
+        return False
+
 
 class ModuleStore:
     def __init__(

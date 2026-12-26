@@ -72,11 +72,14 @@ class StopResult:
 
 
 def _copy(src: IO[bytes], log: IO[bytes]) -> None:
-    """A child's pipe to its log file, as it comes, until the child is gone."""
+    """A child's pipe to its log file, as it comes, until the child is gone. A log that
+    cannot be written (a full disk) loses those lines only: a copier that ended closed the
+    pipe and the child's next line killed it (GAP-280)."""
     with contextlib.suppress(OSError, ValueError):
         while chunk := os.read(src.fileno(), 65536):
-            log.write(chunk)
-            log.flush()
+            with contextlib.suppress(OSError, ValueError):
+                log.write(chunk)
+                log.flush()
     with contextlib.suppress(OSError):
         src.close()
 
@@ -270,7 +273,8 @@ class ProcessRunner:
             self._copier.join(FORCE_CONFIRM_S)  # the child is gone: the pipe ends
             self._copier = None
         if self._log:
-            self._log.close()
+            with contextlib.suppress(OSError):  # a full disk: its last lines are lost
+                self._log.close()
             self._log = None
         if self._job is not None:
             self._job.close()

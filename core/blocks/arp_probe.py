@@ -105,6 +105,22 @@ def request_frame(own_mac: bytes, own_ip: str, target_ip: str) -> bytes:
     return BROADCAST + own_mac + struct.pack("!H", ETH_P_ARP) + arp
 
 
+def announce(nic: str, ip: str, sys_root: Path = Path("/sys/class/net")) -> bool:
+    """Say once that ``ip`` is at this card (an ARP announcement, RFC 5227 2.3), as every PC
+    does when it gets an address: a router that has it at another card of this PC corrects
+    its entry (20 GAP-321). False: it could not be sent."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        mac = bytes.fromhex((sys_root / nic / "address").read_text().strip().replace(":", ""))
+        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ARP)) as sock:
+            sock.bind((nic, 0))
+            sock.send(request_frame(mac, ip, ip))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def answers(frame: bytes, target_ip: str) -> bool:
     """An ARP reply from ``target_ip``."""
     if len(frame) < 42 or frame[12:14] != struct.pack("!H", ETH_P_ARP):

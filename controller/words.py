@@ -26,6 +26,8 @@ REASONS = {
     "controller_shutdown": "the Controller service stopped",
 }
 DEVICE_LOST = "a device stopped answering: {detail}"
+# Weak Wi-Fi signal: the -70 dBm of cause rule R-04 (docs/modules/iptv.md 2), used as is
+WEAK_RSSI_DBM = -70
 
 
 def reason_text(reason: Any) -> str:

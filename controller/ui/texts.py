@@ -28,6 +28,10 @@ TEXT: dict[str, str] = {
     "fault_what_other": "The test stopped: {reason}.",
     "fault_data": "Report written for {run_id} ({verdict}). Data after {last_ok} is missing.",
     "fault_no_report": "No report was written.",
+    "report_owed": "The report of {run_id} could not be made yet; its data is kept."
+    " Free some disk space, then press Retry report in Action Required.",  # CTL-007
+    "fault_title_reset": "Reset All is not complete",
+    "fault_what_reset": "See each device below, then press Reset All again.",
     "fault_restart": "Restart",
     "fault_restart_tip": "Restart the ZeroLoss service on this PC (through its Deployer)",
     "fault_shutdown": "Shut Down All",
@@ -218,6 +222,7 @@ TEXT: dict[str, str] = {
     "stop_failed_title": "Stop did not finish",
     "stop_failed_body": "Stop did not finish: {what}. {why}\n\nThe test may still be running."
     " Press Stop again; if it still does not stop, close ZeroLoss and open it again.",
+    "stop_no_report_title": "The test stopped, but its report could not be made",
     "status_fault": "A fault stopped the test. Press Reset All.",
     "status_finished": "Finished: {verdict}. Open Last report for details.",
     "source_video": "Source video",  # S-48 on the Test area (GAP-115)

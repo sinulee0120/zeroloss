@@ -105,9 +105,21 @@ class WindowsUpdatePause:
         if theirs is not None and theirs > now:
             return None  # the person paused it: theirs to keep and to lift
         end = now + timedelta(hours=PAUSE_H)
-        self.reg.set({**{n: _iso(now) for n in START}, **{n: _iso(end) for n in END}})
+        # the record first (GAP-284): a pause with no record was never taken off. Whole or
+        # not there (GAP-298): an empty one of a full disk said "held" with nothing paused
         self.marker.parent.mkdir(parents=True, exist_ok=True)
-        self.marker.write_text(_iso(end) + "\n", encoding="utf-8")
+        tmp = self.marker.with_name(self.marker.name + ".tmp")
+        try:
+            tmp.write_text(_iso(end) + "\n", encoding="utf-8")
+            tmp.replace(self.marker)
+            self.reg.set({**{n: _iso(now) for n in START}, **{n: _iso(end) for n in END}})
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            if self.marker.exists():  # refused half-way: what was set is taken off
+                with contextlib.suppress(OSError):
+                    self.reg.delete(START + END)
+                self.marker.unlink(missing_ok=True)
+            raise
         return None
 
     def _resume(self) -> str | None:

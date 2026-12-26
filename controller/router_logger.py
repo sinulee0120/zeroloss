@@ -219,7 +219,16 @@ class RouterLogger:
                 self._thread.start()
 
     def close(self) -> None:
+        """The Controller ends (G-11): the logging it started stops too, else it ran on
+        for good. The program saves by itself (GAP-298)."""
         self._halt.set()
+        with self._lock:
+            if self.state != "logging" or self._win is None:
+                return
+            st = self._win.state()
+            if st is not None and st[1]:
+                self._win.press(STOP)
+            self.state = "saving"
 
     def trigger(self, reason: str, device: str) -> bool:
         """A problem the router is to blame for: Start, when the program is idle."""

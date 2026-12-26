@@ -20,6 +20,10 @@ F23 limits: at most ``PER_HOUR`` events an hour keep files (later ones the json 
 pcaps together at most ``PCAP_BUDGET_MB``, the json only when the disk has less than
 ``FREE_MIN_MB``. The files sit with the 1-second records, so the records retrieval
 (02 2-13) brings them to the report folder.
+
+A second whose packets only came out of order keeps files too (GAP-287), but never in the
+place of a loss (GAP-296): its clip does not count against a loss's limits, it has half of
+the pcaps' room at most, and a loss inside its window makes the event the loss's.
 """
 
 from __future__ import annotations
@@ -67,6 +71,9 @@ def trouble(rec: dict[str, Any]) -> list[str]:
     why = []
     if rec.get(k.LOST):
         why.append(f"lost {rec[k.LOST]}")
+    if rec.get(k.REORDERED):  # the router's error too (GAP-271, 287), or this PC's (321)
+        own = " (another network card of this PC)" if rec.get(k.OTHER_CARD_REORDERED) else ""
+        why.append(f"reordered {rec[k.REORDERED]}{own}")
     if rec.get(k.CC_ERRORS):
         why.append(f"CC errors {rec[k.CC_ERRORS]}")
     if rec.get(k.P1_ERRORS) and not rec.get(k.CC_ERRORS):
@@ -74,6 +81,11 @@ def trouble(rec: dict[str, Any]) -> list[str]:
     if rec.get(k.PLAYBACK) in BAD_PLAYBACK:
         why.append(f"playback {rec[k.PLAYBACK]}")
     return why
+
+
+def only_reordered(why: list[str]) -> bool:
+    """Every packet came, some out of order (nothing lost)."""
+    return bool(why) and all(w.startswith("reordered") for w in why)
 
 
 HELD_FACTOR = 3.0  # a pause this many times the usual time between arrivals
@@ -291,11 +303,13 @@ class Evidence:
         self._clock = clock_ns
         self._ring: deque[tuple[bytes, int]] = deque()
         self._open: dict[str, Any] | None = None  # a window waiting for its POST_S
-        self._hour: list[int] = []  # when this hour's events with files began
+        # this hour's events with files: (when, only out of order)
+        self._hour: list[tuple[int, bool]] = []
         self.taken = 0
         self.pcap_bytes = 0
-        self.skipped: list[str] = []  # why an event kept less
+        self._order_bytes = 0  # of these, the clips of packets only out of order
         self.drawing: list[threading.Thread] = []
+        self._order_picture: threading.Thread | None = None  # the last such clip's picture
 
     def feed(self, data: bytes, arrival_ns: int) -> None:
         self._ring.append((data, arrival_ns))
@@ -312,9 +326,17 @@ class Evidence:
             written = self._write(self._open, background=True)
             self._open = None
         why = trouble(rec)
+        e, order = int(rec.get(k.ELAPSED, 0)), only_reordered(why)
+        had_files = False
+        if why and not order and self._open is not None and self._open["order"]:
+            # the loss that came with the packets out of order (it is counted a second
+            # later): one event, timed at the loss, its clip around it (GAP-296)
+            first, self._open = self._open, None
+            had_files = not first["less"]
+            why = [*(f"{w} ({e - first['e']} s before)" for w in first["why"]), *why]
         if why and self._open is None:  # trouble inside an open window is in its clip
-            e = int(rec.get(k.ELAPSED, 0))
-            self._open = {"e": e, "why": why, "files": self._allowed(now_ns, e),
+            less = self._less(now_ns, order)
+            self._open = {"e": e, "why": why, "order": order, "less": "" if had_files else less,
                           "start": now_ns - int((1 + PRE_S) * NS), "mark": now_ns - NS,
                           "until": now_ns + int(POST_S * NS)}  # fmt: skip
         return written
@@ -326,24 +348,23 @@ class Evidence:
         o, self._open = self._open, None
         return self._write(o)
 
-    def _allowed(self, now_ns: int, e: int) -> bool:
-        """Files for this event (else the json only, with why)."""
-        self._hour = [t for t in self._hour if now_ns - t < 3600 * NS]
-        if self._hour and now_ns - self._hour[-1] < MIN_GAP_S * NS:
-            self.skipped.append(f"e{e}: the last clip was less than {MIN_GAP_S:g} s ago")
-            return False
-        if len(self._hour) >= PER_HOUR:
-            self.skipped.append(f"e{e}: {PER_HOUR} events this hour already")
-            return False
+    def _less(self, now_ns: int, order: bool) -> str:
+        """Why this event keeps the json only ("": files too). A loss counts the losses'
+        clips; one only out of order (``order``) counts them all (GAP-296)."""
+        self._hour = [h for h in self._hour if now_ns - h[0] < 3600 * NS]
+        counted = [t for t, was_order in self._hour if order or not was_order]
+        if counted and now_ns - counted[-1] < MIN_GAP_S * NS:
+            return f"the last clip was less than {MIN_GAP_S:g} s ago"
+        if len(counted) >= PER_HOUR:
+            return f"{PER_HOUR} events this hour already"
         try:
             free = self._free_mb(self.folder)
         except OSError:
             free = 0
         if free < FREE_MIN_MB:
-            self.skipped.append(f"e{e}: {free} MB free (needs {FREE_MIN_MB})")
-            return False
-        self._hour.append(now_ns)
-        return True
+            return f"{free} MB free (needs {FREE_MIN_MB})"
+        self._hour.append((now_ns, order))
+        return ""
 
     def _write(self, o: dict[str, Any], background: bool = False) -> Path:
         packets = [p for p in self._ring if o["start"] <= p[1] <= o["until"]]
@@ -355,9 +376,12 @@ class Evidence:
             return path
         t = threading.Thread(target=self._files, args=(o, packets, stem, to_real),
                              name="iptv-evidence-write", daemon=True)  # fmt: skip
-        self.drawing.append(t)
-        t.start()
+        self._start(t)
         return path
+
+    def _start(self, t: threading.Thread) -> None:
+        self.drawing = [*(x for x in self.drawing if x.is_alive()), t]
+        t.start()
 
     def _files(self, o: dict[str, Any], packets: list[tuple[bytes, int]], stem: str,
                to_real: int) -> None:  # fmt: skip
@@ -368,25 +392,34 @@ class Evidence:
             "from_s": -PRE_S - 1, "to_s": POST_S, "group": f"{self.group}:{self.port}",
             **({"path": "primed unicast", "from": f"{self.sender[0]}:{self.sender[1]}"}
                if self.sender else {}),
-            "pcap": None, "picture": None, "kept_less": None,
-            "reading": reading(packets, o["mark"]) if packets else None,
+            "pcap": None, "picture": None, "kept_less": o["less"] or None,
+            # one only out of order, with no files: its "why" says it all, and a router that
+            # does it all the time would keep this PC reading clips (GAP-296)
+            "reading": (reading(packets, o["mark"])
+                        if packets and not (o["order"] and o["less"]) else None),
         }  # fmt: skip
         self.taken += 1
-        files = bool(o["files"]) and bool(packets)
-        if not o["files"]:
-            info["kept_less"] = self.skipped[-1] if self.skipped else "limit"
+        files = not o["less"] and bool(packets)
         if files:
             src, sport = self.sender or ("0.0.0.0", None)
             data = pcap_bytes(packets, self.group, self.port, to_real, src, sport)
-            if self.pcap_bytes + len(data) <= PCAP_BUDGET_MB * (1 << 20):
+            room = (PCAP_BUDGET_MB << 20) - self.pcap_bytes
+            if o["order"]:  # half is left for losses (GAP-296)
+                room = min(room, (PCAP_BUDGET_MB << 19) - self._order_bytes)
+            if len(data) <= room:
                 pcap = self.folder / f"{stem}.pcap"
                 pcap.write_bytes(data)
                 info["pcap"] = pcap.name
                 self.pcap_bytes += len(data)
+                self._order_bytes += len(data) if o["order"] else 0
             else:
-                info["kept_less"] = f"pcaps reached {PCAP_BUDGET_MB} MB"
-        drawing = any(t.is_alive() for t in self.drawing if t.name == "iptv-evidence")
-        if files and self._render is not None and drawing:  # one picture at a time
+                most = PCAP_BUDGET_MB // 2 if o["order"] else PCAP_BUDGET_MB
+                info["kept_less"] = f"pcaps reached {most} MB"
+        # one picture at a time; a loss's waits for that of a clip only out of order
+        wait = None if o["order"] else self._order_picture
+        drawing = any(t.is_alive() for t in self.drawing
+                      if t.name == "iptv-evidence" and t is not wait)  # fmt: skip
+        if files and self._render is not None and drawing:
             info["kept_less"] = "no picture: the one before was still being made"
         elif files and self._render is not None:
             ts = self.folder / f".{stem}.ts"
@@ -394,17 +427,20 @@ class Evidence:
             jpg = self.folder / f"{stem}.jpg"
             at = (o["mark"] - packets[0][1]) / NS  # the trouble second's start in the clip
             info["picture"] = jpg.name
-            t = threading.Thread(target=self._draw, args=(ts, jpg, at), name="iptv-evidence",
-                                 daemon=True)  # fmt: skip
-            self.drawing.append(t)
-            t.start()
+            t = threading.Thread(target=self._draw, args=(ts, jpg, at, wait),
+                                 name="iptv-evidence", daemon=True)  # fmt: skip
+            if o["order"]:
+                self._order_picture = t
+            self._start(t)
         path = self.folder / f"{stem}.json"
         tmp = path.with_name(path.name + ".tmp")  # the records fetch never sees half a file
         tmp.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
 
-    def _draw(self, ts: Path, jpg: Path, at_s: float) -> None:
+    def _draw(self, ts: Path, jpg: Path, at_s: float, after: threading.Thread | None) -> None:
         try:
+            if after is not None:
+                after.join()
             assert self._render is not None
             self._render(ts, jpg, at_s)
         except Exception:  # a picture that cannot be made leaves the pcap and the json
@@ -508,7 +544,8 @@ def screen_render(procs_dir: Path, ffmpeg: str, crop: str, length_s: float = 0.0
         if sys.platform.startswith("linux"):
             argv = ["nice", "-n", "19", *argv]
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+            done = subprocess.run(argv, capture_output=True, text=True,
+                                  errors="replace", timeout=120,
                                   check=False, creationflags=NO_WINDOW)  # fmt: skip
             return screen_freezes(done.stderr, length_s)
         except (OSError, subprocess.SubprocessError):

@@ -46,6 +46,48 @@ def test_only_noted_problems_do_not_count_and_warnings_say_how_many() -> None:
     )
 
 
+def test_a_dropped_wifi_is_a_check_and_a_dropped_cable_is_not_trustworthy() -> None:
+    """GAP-314: 05 5.3 (user 2026-09-26) keeps a wireless receiver's drop under the normal
+    rules because the router's access point may have let it go, yet this line said "not
+    trustworthy, red results may come from the tool or receivers" of the same run."""
+    wifi = {**problem("ZL-NET-015", "tab", "error"), "wifi": True}
+    t = measurement_trust({"problems": [wifi]}, cells())
+    assert t["level"] == "warn"
+    assert line(t) == "Measurement: ⚠ Check 1 item (A receiver's Wi-Fi dropped (tab))"
+    cable = {**problem("ZL-NET-015", "rx", "error"), "wifi": False}
+    t = measurement_trust({"problems": [cable, wifi]}, cells())
+    assert t["level"] == "bad" and "(A test link dropped (rx))" in (line(t) or "")
+
+
+def test_low_memory_and_a_capture_tool_are_checks_with_the_times_it_ran() -> None:
+    """GAP-318: 05 4.7 "External capture tool was running on RECV-01 from … to …" under the
+    verdict, from the run's own events; the verdict itself is not touched."""
+
+    def ev(code: str, device: str, at: float, **data: Any) -> dict[str, Any]:
+        return {"code": code, "level": "warn", "device": device, "run_s": at, "data": data}
+
+    rows = [problem("ZL-RCV-013", "rx"), problem("ZL-RCV-013", "tx"), problem("ZL-SYS-001", "rx")]
+    events = [
+        ev("ZL-RCV-013", "rx", 65.0, programs=["wireshark"]),
+        ev("ZL-RCV-013", "rx", 125.0, programs=["dumpcap", "wireshark"]),  # one more of them
+        ev("ZL-INFO", "rx", 725.0, clears=["ZL-RCV-013"]),
+        ev("ZL-RCV-013", "tx", 3700.0, programs=["tcpdump"]),
+        ev("ZL-INFO", "tx", 3800.0, clears=["ZL-SYS-003"]),  # another problem's end
+    ]
+    t = measurement_trust({"problems": rows}, cells(), events=events)
+    assert t["level"] == "warn"
+    (tool,) = [c for c in t["checks"] if c["id"] == "capture_tool"]
+    assert tool["text"] == (
+        "External capture tool was running on rx from 1m 05s to 12m 05s (dumpcap, wireshark), "
+        "on tx from 1h 01m to the end (tcpdump)"
+    )
+    (mem,) = [c for c in t["checks"] if c["id"] == "memory"]
+    assert mem["level"] == "warn" and mem["text"] == "A PC was low on memory (rx)"
+    live = measurement_trust({"problems": rows}, cells())  # the top bar has no events
+    assert "External capture tool was running (rx, tx)" in (line(live) or "")
+    assert measurement_trust({"problems": []}, cells(), events=[])["level"] == "ok"
+
+
 def test_500_random_combinations_follow_the_rule_table() -> None:
     """F25 4: the level is the table's for any combination."""
     rnd = random.Random(25)
@@ -108,6 +150,37 @@ def test_a_recovered_run_still_says_whether_to_trust_it() -> None:
               {"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx"},
               {"code": "ZL-INFO", "level": "info", "device": "t460-rx"}]  # fmt: skip
     rows = _problems_of(events)
-    assert rows == [{"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx"}]
+    assert rows == [
+        {"code": "ZL-SYS-003", "level": "warn", "device": "t460-rx", "wifi": False}]  # fmt: skip
     t = measurement_trust({"problems": rows}, cells())
     assert t["level"] == "bad" and "A PC's CPU was busy (t460-rx)" in (line(t) or "")
+
+
+def test_a_recovered_run_tells_a_wifi_drop_from_a_cable() -> None:
+    """GAP-314: the same split from the run's own events.log."""
+    from controller.run import _problems_of
+
+    on = {"nic": "x", "wifi": {"channel": 36, "band": "5GHz"}}
+    events = [{"code": "ZL-NET-015", "level": "error", "device": "tab", "data": {"before": on}},
+              {"code": "ZL-NET-015", "level": "warn", "device": "tab", "data": {}}]  # fmt: skip
+    rows = _problems_of(events)
+    assert rows == [{"code": "ZL-NET-015", "level": "error", "device": "tab", "wifi": True}]
+    assert measurement_trust({"problems": rows}, cells())["level"] == "warn"
+
+
+def test_a_stream_by_the_pcs_other_card_is_a_check_and_said_only_when_it_can_be_told() -> None:
+    """GAP-321: the T460's run of 2026-12-26 said "trustworthy" while its Wi-Fi stream came in
+    by its cable for 35 s."""
+
+    def by(*seconds: int | None) -> dict[str, list[dict[str, Any]]]:
+        return {"rx": [{**cells()["rx"][0], "receiver": {"other_card_s": n}} for n in seconds]}
+
+    texts = [c["text"] for c in measurement_trust({"problems": []}, by(None, None))["checks"]]
+    assert not [t for t in texts if "under test" in t or "another network card" in t]
+    good = measurement_trust({"problems": []}, by(0, 0))
+    assert good["level"] == "ok" and "The stream came in by the card under test" in [
+        c["text"] for c in good["checks"]]  # fmt: skip
+    t = measurement_trust({"problems": []}, by(0, 35))
+    assert t["level"] == "warn" and line(t) == (
+        "Measurement: ⚠ Check 1 item (The stream came in by another network card of the PC (rx))"
+    )

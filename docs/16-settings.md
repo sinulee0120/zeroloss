@@ -54,7 +54,7 @@
 | S-42 | Heartbeat suspect / lost | Adv | 3 s / 10 s | 의심 2~10 s, 사망 5~60 s (의심 < 사망) | 🔒 | F11 |
 | S-56 | Without the Controller (Controller 없이, 2026-10-09 사용자 "이어받기", 20 GAP-130) | Adv | Keep running to the planned end | Keep running to the planned end / Stop after 10 s — Controller가 응답하지 않을 때(잠듦·네트워크 끊김) 시험 PC들이 예정 끝까지 계속 보내고 재고, Controller가 돌아오면 같은 시험을 이어받음; 또는 예전처럼 10초 뒤 정지 | 🔒 | F11, 09 CTL-008 |
 | S-43 | Report location | Adv | C:\ZeroLoss\Reports (Linux: `~/ZeroLoss/Reports`) | 서비스가 쓸 수 있는 로컬 폴더(OneDrive·네트워크 드라이브 경고, 서비스 쓰기 권한 확인) | 🔒 | F15, RPT-001 |
-| S-44 | Results web access | Adv | Same subnet | Off / This PC only / Same subnet | 가능 | 07 7장 |
+| S-44 | Results web access | Adv | Same subnet | Off / This PC only / Same subnet | 가능 | 07 7장. 화면에서 `Off`는 회색(Help·Live view가 같은 페이지, 02 12, 20장 GAP-312) |
 | S-45 | Request signing (pairing key) | Adv | Off | Off / On | 🔒 | D30 |
 | S-46 | Tool update check | Adv | Weekly | Off / Daily / Weekly | 가능 | 15 |
 | S-47 | Channel change success timeout | Adv | 5 s | 0.5~30 s (0.1 s 단위) | 🔒 | F19, 05 1.6-2 |
@@ -80,9 +80,9 @@
 | S-63 | Directions (Throughput) | Adv | LAN→WAN, then WAN→LAN | LAN→WAN, then WAN→LAN(LAN PC 기준 보내기=업로드, 받기=-R 다운로드, 따로따로) / LAN→WAN only / WAN→LAN only | 🔒 | throughput.md 1.3 (2026-10-17 사용자 "send와 receive를 각각 iperf, iperf -R로", 레퍼런스 B→A·A→B 선택) |
 | S-64 | UDP rate (Throughput) | Adv | 95 % | 1~100 % (협상된 링크 속도 기준 -b) | 🔒 | throughput.md 0 (레퍼런스 udp_bandwidth_percent 95) |
 | S-65 | Cards to test (Throughput) | Devices | 없음 | Devices에서 PC의 카드마다 줄이 있고 사용자가 체크: 공유기 LAN 쪽 유선 카드, 또는 Wi-Fi 카드(이 Controller PC의 것도) + 2.4/5/6 GHz마다 공유기 Wi-Fi(그 카드의 스캔에서 고름, 옆 칸에 암호 — 빈칸 = 암호 없음, open 망은 "open" 표시; 02 2-10-2). 아무것도 대신 고르지 않음 | 🔒 | throughput.md 1.3 (2026-10-17 사용자 "연결된 포트가 있으면 그만큼 row가 늘어나야지 그래야 사용자가 고르지", "와이파이도 카드 뭐로 할건지 사용자가 정할거야") |
-| S-66 | Router Logger (2026-11-05 사용자: 문제 때 공유기 FW 로그) | Adv | Off | Off / On — On이면 공유기 쪽 손실(1개라도)·깨짐(CC/P1, 재생기 glitch)·멈춤(freeze)·지터가 한계를 넘는 1초, 영상 없음(1초에 0개, 또는 warm-up에서 안정된 영상이 안 옴)에 Router Logger 프로그램의 start를 백그라운드로 누르고, 기록 시간 뒤 stop, 저장이 끝날 때까지 기다림. 그동안 온 문제는 무시(알림만). 송신·수신 쪽 창(SND·NET-015·SYS-003·RCV-006) 안의 문제는 공유기 것이 아니라 누르지 않음. 문제가 Controller에 오는 즉시 누름(2026-12-05 사용자 "firmware logging은 바로 해야지", 20장 GAP-235); 3초 뒤 늦게 온 송신·수신 창으로 공유기 것이 아니라고 판정되면 알림만(그 로그는 공유기 것 아님) | 🔒 | 13 4 |
+| S-66 | Router Logger (2026-11-05 사용자: 문제 때 공유기 FW 로그) | Adv | Off | Off / On — On이면 공유기 쪽 손실(1개라도)·순서 뒤바뀜(1개라도, 2026-12-25 사용자, 20장 GAP-291)·깨짐(CC/P1, 재생기 glitch)·멈춤(freeze)·지터가 한계를 넘는 1초, 영상 없음(1초에 0개, 또는 warm-up에서 안정된 영상이 안 옴)에 Router Logger 프로그램의 start를 백그라운드로 누르고, 기록 시간 뒤 stop, 저장이 끝날 때까지 기다림. 그동안 온 문제는 무시(알림만). 송신·수신 쪽 창(SND·NET-015·SYS-003·RCV-006) 안의 문제는 공유기 것이 아니라 누르지 않음(메모리 부족 SYS-001·캡처 프로그램 RCV-013은 표시만이라 막지 않음, 05 5.3). 문제가 Controller에 오는 즉시 누름(2026-12-05 사용자 "firmware logging은 바로 해야지", 20장 GAP-235); 3초 뒤 늦게 온 송신·수신 창으로 공유기 것이 아니라고 판정되면 알림만(그 로그는 공유기 것 아님) | 🔒 | 13 4 |
 | S-67 | Router Logger jitter limit | Adv | 200 ms | 1~10000 ms (수신 장비의 1초 지터, 시험하는 사람마다 정함) | 🔒 | 13 4 |
-| S-68 | Router Logger record time | Adv | 30 s | 1~3600 s (문제 뒤 기록하고 stop을 누를 때까지) | 🔒 | 13 4 |
+| S-68 | Router Logger record time | Adv | 30 s | 1~3600 s (문제 뒤 기록하고 stop을 누를 때까지; 그 전에 Controller를 닫으면 그때 stop을 누름, 2026-12-26 20장 GAP-298) | 🔒 | 13 4 |
 | S-69 | Router Logger program | Adv | 없음 | 이 PC의 프로그램 파일 전체 경로(.exe), 이 PC에만 저장. 그 프로그램이 켜져 있어야 함 | 🔒 | 13 4 |
 | S-70 | Video folder (sender PC) | Adv | 없음(송신 PC 기본 위치: Ubuntu `/var/lib/zeroloss/media`, Windows `C:\ZeroLoss\Media`) | 송신 PC의 영상 폴더 전체 경로. 사용자 영화는 그 맨 위, ZeroLoss가 만든 영상은 `generated/`. 그 PC가 기억함(2026-11-27, 20장 GAP-195) | 🔒 | iptv 1-1 |
 | S-71 | Router description (UPnP) | Adv | On | On / Off — 시작 때 Controller가 공유기의 공개 UPnP 장치 설명(XML)을 한 번 읽어 모델·펌웨어를 보고서에(03 F14 "DUT 정보"). 로그인·변경 없음. Off면 공유기에 아무것도 묻지 않음(2026-11-28, 20장 GAP-205) | 🔒 | 03 F14, 12 4-2 |

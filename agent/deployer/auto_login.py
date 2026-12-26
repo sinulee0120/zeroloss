@@ -35,9 +35,12 @@ def enable(conf: Path, orig: Path, user: str) -> dict[str, Any]:
     kept = json.loads(orig.read_text(encoding="utf-8")) if orig.is_file() else None
     original = kept["text"] if kept else before  # a second install keeps the first original
     after = _with_ours(_without_ours(before), user)
-    conf.write_text(after, encoding="utf-8")
     orig.parent.mkdir(parents=True, exist_ok=True)
-    orig.write_text(json.dumps({"text": original, "ours": after, "user": user}), encoding="utf-8")
+    tmp = orig.with_name(orig.name + ".tmp")  # the record first (GAP-298): without one,
+    tmp.write_text(json.dumps({"text": original, "ours": after, "user": user}),
+                   encoding="utf-8")  # removal left the PC logging in by itself  # fmt: skip
+    tmp.replace(orig)
+    conf.write_text(after, encoding="utf-8")
     return {"user": user, "file": str(conf), "changed": after != before}
 
 

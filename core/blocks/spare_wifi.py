@@ -16,6 +16,7 @@ calls with a time limit only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -35,7 +36,8 @@ Run = Callable[[list[str]], tuple[int, str]]
 
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
+        done = subprocess.run(argv, capture_output=True, text=True,
+                              errors="replace", timeout=TIMEOUT_S,
                               check=False, creationflags=NO_WINDOW)  # fmt: skip
     except (OSError, subprocess.SubprocessError) as e:
         return 1, str(e)
@@ -85,8 +87,7 @@ class SpareWifi:
             if not new:
                 return {}
             try:
-                self.custody.parent.mkdir(parents=True, exist_ok=True)
-                self.custody.write_text(json.dumps({"cards": held + new}), encoding="utf-8")
+                self._write(held + new)
             except OSError as e:
                 return {n: f"cannot keep the record: {e}" for n in new}
             out = {}
@@ -94,7 +95,9 @@ class SpareWifi:
                 rc, text = self.run(self._argv(nic, False))
                 out[nic] = "off" if rc == 0 else (text[-200:] or f"exit {rc}")
             left = [n for n in held + new if n in held or out.get(n) == "off"]
-            self._write(left)
+            if left != held + new:
+                with contextlib.suppress(OSError):  # still written down: only told "up" again
+                    self._write(left)
             return out
 
     def restore_all(self) -> dict[str, str]:
@@ -109,14 +112,17 @@ class SpareWifi:
                 if rc != 0 and "Cannot find device" in text:  # unplugged: nothing to bring
                     gone.append(nic)
             if out:
-                self._write([n for n, v in out.items() if v != "on" and n not in gone])
+                with contextlib.suppress(OSError):  # as above
+                    self._write([n for n, v in out.items() if v != "on" and n not in gone])
             return out
 
     def _write(self, cards: list[str]) -> None:
-        try:
-            if cards:
-                self.custody.write_text(json.dumps({"cards": cards}), encoding="utf-8")
-            else:
-                self.custody.unlink(missing_ok=True)
-        except OSError:
-            pass  # the next restore reads what is there
+        """The record whole or as it was: a full disk emptied it, and a card taken down
+        before stayed down for good (GAP-298)."""
+        if not cards:
+            self.custody.unlink(missing_ok=True)
+            return
+        self.custody.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.custody.with_name(self.custody.name + ".tmp")
+        tmp.write_text(json.dumps({"cards": cards}), encoding="utf-8")
+        tmp.replace(self.custody)

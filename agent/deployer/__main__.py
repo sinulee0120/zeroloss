@@ -15,7 +15,13 @@ import threading
 from pathlib import Path
 
 from agent.deployer import auto_login
-from agent.deployer.agent_link import AgentLink, ServiceControl, SystemdService, WindowsService
+from agent.deployer.agent_link import (
+    LOCAL_PORT,
+    AgentLink,
+    ServiceControl,
+    SystemdService,
+    WindowsService,
+)
 from agent.deployer.modules import Layout
 from agent.deployer.nodesetup import (
     NodePaths,
@@ -54,8 +60,9 @@ def main(argv: list[str] | None = None) -> int:
         service = WindowsService(name)
     else:
         ap.error("--service must be systemd:<unit> or windows:<name>")
-    dep = Deployer(Layout(ns.data, ns.modules), AgentLink(service, ns.agent_port),
-                   ns.host, ns.port, watch=not ns.no_watch, owner=ns.data_owner,
+    link = AgentLink(service, ns.agent_port, local_port=LOCAL_PORT)
+    dep = Deployer(Layout(ns.data, ns.modules), link, ns.host, ns.port,
+                   watch=not ns.no_watch, owner=ns.data_owner,
                    apt_dir=APT_DIR, media_root=_system_root())  # fmt: skip
     if ns.windows_service:  # 06 4.2 (2026-11-21): started by Windows at boot
         from agent.deployer import win_service

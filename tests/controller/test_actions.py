@@ -156,9 +156,14 @@ def test_a_wifi_drop_asks_for_the_router_wifi_not_a_cable() -> None:
     b = ActionBoard(grace=False)
     before = {"nic": "wlx0", "wifi": {"channel": 153}}
     b(ev("ZL-NET-015", "rx", nic="wlx0", before=before, run_id="R1"))
-    b(ev("ZL-NET-015", "tx", nic="eth0", before={"nic": "eth0", "wifi": None}, run_id="R1"))
+    b(ev("ZL-NET-015", "tx", nic="eth0", before={"nic": "eth0", "link_mbps": 1000}, run_id="R1"))
+    # GAP-314: a Wi-Fi card always has "wifi", null when it could not be read just before the
+    # drop (199 of the 3,850 kept events); its row then asked for a cable
+    b(ev("ZL-NET-015", "rx2", nic="wlx0", before={"nic": "wlx0", "wifi": None}, run_id="R1"))
     got = {a["device"]: a["action_id"] for a in b.snapshot()["actions"]}
-    assert got == {"rx": "human.wifi.check", "tx": "human.cable.check"}
+    assert got == {"rx": "human.wifi.check", "tx": "human.cable.check", "rx2": "human.wifi.check"}
+    for a in b.snapshot()["actions"]:  # a tablet asks for it too (GAP-311): it is no "PC"
+        assert a["action_id"] != "human.wifi.check" or "PC" not in a["how"]
 
 
 def test_a_pc_with_its_time_sync_off_gets_a_button() -> None:
@@ -172,3 +177,29 @@ def test_a_pc_with_its_time_sync_off_gets_a_button() -> None:
     (row,) = b.snapshot()["actions"]
     assert row["action_id"] == "human.pc.time_sync_on" and row["choose"] == "time_sync"
     assert row["choices"] == [{"id": "t460-rx", "label": "Turn on time sync on t460-rx"}]
+
+
+def test_each_test_without_a_report_has_its_own_button() -> None:
+    """GAP-293: a second test whose report failed found the row already open: no button for
+    it, and one press closed the row for both."""
+    done: list[str] = []
+    b = ActionBoard(grace=False, on_done=lambda a, actor: done.append(actor))
+
+    def failed(run: str) -> Event:
+        choices = [{"id": run, "label": f"Retry report {run}"}]
+        return ev("ZL-CTL-007", "", run_id=run, choose="retry_report", choices=choices)
+
+    for run in ("R1", "R2", "R1"):  # R1 failed again on its retry: still one button
+        b(failed(run))
+    key = "human.report.retry|"
+    assert [c["id"] for c in (b.waiting_row(key) or {})["choices"]] == ["R1", "R2"]
+    b.choice_done(key, "R1")
+    assert [c["id"] for c in (b.waiting_row(key) or {})["choices"]] == ["R2"] and done == []
+    b.choice_done(key, "R2")
+    b.choice_done(key, "R2")  # nothing waiting: nothing happens
+    assert b.waiting_row(key) is None and done == ["human"]
+    # a question with candidates (which card) is not a list of things to do
+    b(ev("ZL-DSC-006", choices=[{"id": "enp1s0"}]))
+    b(ev("ZL-DSC-006", choices=[{"id": "enp2s0"}]))
+    row = next(a for a in b.snapshot()["actions"] if a["state"] == "waiting")
+    assert [c["id"] for c in row["choices"]] == ["enp1s0"]

@@ -5,6 +5,7 @@ windows onto it through 127.0.0.1:10994 (docs/02-data.md 2, 13-ai-loop 2).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -50,6 +51,7 @@ from core.events.bus import Event
 from core.modules.registry import discover as discover_modules
 from core.modules.registry import load_run_entry
 from core.node import CORE_PORT, LOCAL_PORT, Node
+from core.protocol import source_pick
 from core.protocol.client import NodeClient
 from core.protocol.envelope import Request, ZlError
 from core.protocol.http_server import Query
@@ -78,6 +80,7 @@ RECORDS_JOIN_S = 30.0  # a file being fetched ends within its read timeout
 # moved or came back is found without anyone pressing a button
 IDLE_LINK_S = 2.0
 IDLE_LINK_TIMEOUT_S = 1.0
+IDLE_SEARCH_S = 5.0  # one that never answered: from which card of this PC (source_pick)
 OWED_EVERY_S = 60.0  # records owed by a PC that answers again: asked at most this often
 AUTO_RESET_EVERY_S = 30.0  # a Reset All that fails again is not retried every round
 IDLE_WATCH_ENV = "ZEROLOSS_IDLE_WATCH"  # "0": off (automatic tests use their own devices)
@@ -274,12 +277,14 @@ class ControllerService:
                             clears=["ZL-DSC-017"])  # fmt: skip
             return {"key": key, "choice": choice, "time_sync": got}
         if kind == "wan_route":  # NET-023: this PC's way to the router WAN side
-            wan_route.forget_asked()
-            routed = self.run.wan_route()
+            subnet = str((row.get("ask") or {}).get("subnet") or wan_route.WAN_B)
+            routed = self.run.add_route(subnet)  # Windows asks the person
             if "now through" not in routed and "already" not in routed:
                 raise ZlError("NET-023", "The route was not added", routed,
-                              "Press the button again; answer Yes in Windows.")  # fmt: skip
+                              "Answer Yes in the Windows question, then press the button "
+                              "again.")  # fmt: skip
             self.actions.done(key)
+            self.run.route_said(routed, subnet)  # its problem closes too
             return {"key": key, "choice": choice, "route": routed}
         if kind == "throughput_fix":  # NET-024: a card not put back, fixed by hand
             ask = row.get("ask") or {}
@@ -290,7 +295,7 @@ class ControllerService:
             return {"key": key, "choice": choice, "resumed": got.get("resumed")}
         if kind == "retry_report":  # CTL-007: the report again from the kept data
             made = self.run.retry_report(choice)
-            self.actions.done(key)
+            self.actions.choice_done(key, choice)
             return {"key": key, "choice": choice, "report": made}
         raise ZlError("DSC-012", "Request rejected", detail=f"unknown choice kind {kind!r}")
 
@@ -310,7 +315,8 @@ class ControllerService:
 
     def stop(self) -> None:
         if self.run.state.value == "RUNNING":
-            self.run.stop("controller_shutdown")
+            with contextlib.suppress(ZlError):  # said (CTL-007); the rest is closed too
+                self.run.stop("controller_shutdown")
         self.run.close()  # F18: the broadcast too
         self._closing.set()  # a retrieval stops between files, the watch ends (G-11)
         if self._watch_thread is not None:
@@ -574,6 +580,7 @@ class ControllerService:
         self.run.wan_route_to(str(net_of(new)))
         end = time.monotonic() + WAN_MOVE_WAIT_S
         while time.monotonic() < end and not self._closing.is_set():
+            source_pick.find(new, port, every_s=0)  # which card of this PC reaches it (GAP-319)
             try:
                 self._set_address(dev, new, port)
                 self.node.bus.publish(Event("ZL-INFO", "info", f"{dev.name} answers at {new} "
@@ -1162,10 +1169,14 @@ class ControllerService:
             clients.pop(gone).close()
 
         def ask(name: str) -> bool:
+            c = clients[name]
             try:
-                h = clients[name].get("/v1/health", timeout_s=IDLE_LINK_TIMEOUT_S)
+                h = c.get("/v1/health", timeout_s=IDLE_LINK_TIMEOUT_S)
                 return str(h.get("device_id") or "") == ids[name]  # GAP-155: that PC
             except ZlError:
+                # GAP-319: one just turned on is seen within seconds, not half a minute. Not
+                # waited for: the others' screens say "Connected" only when asked in time
+                pool.submit(source_pick.find, c.host, c.port, every_s=IDLE_SEARCH_S)
                 return False
 
         names = [d.name for d in devs]

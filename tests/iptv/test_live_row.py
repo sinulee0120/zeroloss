@@ -132,6 +132,18 @@ def test_playing_only_from_the_players_own_report() -> None:
     assert all("Playing" not in i["label"] for i in live_row(PLAN, rx(), {})["items"])
 
 
+def test_a_wireless_boxs_values_begin_with_its_signal() -> None:
+    """GAP-306 (11-ui 3): the box's lowest RSSI and Wi-Fi rate first; a wired one has none."""
+    from modules.iptv.run import cell_values
+
+    air = {"rssi_dbm_min": -61, "link_mbps_min": None, "band": "5GHz", "channel": 36}
+    vals = cell_values({"wifi": air})
+    assert [(v["key"], v["value"], v["unit"]) for v in vals[:3]] == [
+        ("rssi_min", -61, "dBm"), ("wifi_rate_min", None, "Mbps"), ("lost", None, "")]  # fmt: skip
+    assert [v["key"] for v in vals if v.get("why")] == ["rssi_min"]  # before a box's reasons
+    assert "rssi_min" not in {v["key"] for v in cell_values({"wifi": None})}
+
+
 def test_cell_values_are_the_boxs_own_numbers() -> None:
     """GAP-146/147: what each 5-minute box shows, in the reference board's order (loss
     count and %, MLR, jitter, bitrate avg/min, packets, Seq R/D/L/G/E), without the

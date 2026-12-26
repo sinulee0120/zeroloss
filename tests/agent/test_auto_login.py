@@ -122,6 +122,16 @@ def test_monkey_files(tmp_path: Path) -> None:
         assert conf.read_text(encoding="utf-8") == text, seed
 
 
+def test_nothing_changes_without_a_record(tmp_path: Path) -> None:
+    """GAP-298: written after the change: a full disk left the PC logging in by itself for
+    good, with nothing for the removal to go by."""
+    conf, _ = files(tmp_path)
+    (tmp_path / "file").write_text("in the way")
+    with pytest.raises(OSError):
+        al.enable(conf, tmp_path / "file" / "orig.json", "tester")
+    assert conf.read_text(encoding="utf-8") == UBUNTU
+
+
 def test_removal_puts_it_back(tmp_path: Path) -> None:
     paths, fake = NodePaths(tmp_path), FakeSystem()
     node_setup(paths, fake)

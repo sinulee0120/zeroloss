@@ -131,7 +131,8 @@ def test_the_loop_seam_has_no_picture_gap(tmp_path: Path, audio_s: float) -> Non
     real send chain no picture is missing for more than two frames (it was 0.37 s)."""
     out = tmp_path / "ch1.ts"
     subprocess.run(prepare_command("ffmpeg", HD, 1, out, source=movie(tmp_path, 3.0, audio_s),
-                                   seconds=600, preset="ultrafast"), check=True)  # fmt: skip
+                                   seconds=3.0,  # the picture's end, as Preparer (GAP-282)
+                                   preset="ultrafast"), check=True)  # fmt: skip
     gap = av_end_gap(out, 3.0)
     assert gap is not None and gap <= FRAME_S, gap
     # one frame + ~20 ms the TS muxer leaves at the end (the same for generated videos);
@@ -380,3 +381,24 @@ def test_the_encoder_speed_does_not_make_a_movie_again(tmp_path: Path) -> None:
         "tag": "ab12cd34",
     }
     assert fast._key(**key) == slow._key(**key)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("video_s", "audio_s", "fps"), [(12, 20, "30"), (12.3, 9, "24000/1001"), (12, 12, "30")]
+)
+def test_a_whole_movie_of_any_length_is_made(
+    tmp_path: Path, bus: Any, video_s: float, audio_s: float, fps: str
+) -> None:
+    """GAP-282 (2026-12-25 audit): with ``-shortest`` alone the sound of these ended
+    52~96 ms away from the picture and the check refused the whole movie."""
+    src = tmp_path / "movie.mkv"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    f"testsrc2=s=320x180:r={fps}:d={video_s}", "-f", "lavfi", "-i",
+                    f"sine=d={audio_s}", "-c:v", "libx264", "-preset", "ultrafast", "-c:a",
+                    "aac", str(src)], check=True)  # fmt: skip
+    p = make(tmp_path, bus[0])
+    p.request("HD", MUX, [1], {1: src}, whole=True)
+    st = wait_idle(p)
+    assert st["channels"][0]["state"] == "ready", st["channels"][0]
+    made = p.ready("HD", 1, MUX, src, True)
+    assert made is not None and (av_end_gap(made, video_s) or 0) <= FRAME_S

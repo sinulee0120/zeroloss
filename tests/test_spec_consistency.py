@@ -6,6 +6,7 @@
   the table").
 - The IPTV 1-second short keys are exactly the ones docs/02-data.md 7 lists.
 - Core never names a test type (no "if IPTV..." branches in core/).
+- The ranges CLAUDE.md gives for the numbered lists end where the lists do.
 """
 
 from __future__ import annotations
@@ -71,3 +72,31 @@ def test_core_does_not_name_a_test_type() -> None:
         if re.search(r"\biptv\b|\biperf\b", p.read_text(encoding="utf-8"), re.I)
     ]
     assert not offenders, f"core/ must stay test-type neutral: {offenders}"
+
+
+def test_the_ranges_in_claude_md_end_where_the_lists_do() -> None:
+    """2026-12-26 audit (G-19): the index said R-01~R-18 and K-01~K-27 long after R-30, K-31."""
+    index = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    lists = {
+        "R": re.findall(r"^\| \*\*R-(\d{2})", doc("modules/iptv.md"), re.M),
+        "K": re.findall(r"^\| K-(\d{2}) ", doc("16-settings.md"), re.M),
+        "G": re.findall(r"^\| G-(\d{2}) ", doc("20-spec-gaps.md"), re.M),
+    }
+    for kind, numbers in lists.items():
+        named = [int(n) for n in re.findall(rf"\b{kind}-(\d{{2}})", index)]
+        assert max(named) == max(int(n) for n in numbers), (kind, max(named), max(numbers))
+
+
+def test_memory_limits_and_capture_programs_are_the_documents() -> None:
+    """20 G-16 (GAP-318): 09 SYS-001's limits and RCV-013's program names, as the code has them."""
+    from core.blocks.capture_watch import CAPTURE_PROGRAMS
+    from core.blocks.memory_watch import STOP_PCT, WARN_PCT
+
+    text = (ROOT / "docs" / "09-exceptions.md").read_text(encoding="utf-8")
+    (memory,) = [x for x in text.splitlines() if x.startswith("| SYS-001 ")]
+    assert f"**{WARN_PCT:g}% 미만 경고, {STOP_PCT:g}% 미만 위험**" in memory
+    (capture,) = [x for x in text.splitlines() if x.startswith("| RCV-013 ")]
+    listed = capture.split("|")[2].split("실행:")[1]
+    assert set(re.findall(r"`([^`]+)`", listed)) == set(CAPTURE_PROGRAMS)
+    # names are compared in lower case, and Linux cuts them at 15 letters
+    assert all(x == x.lower() and len(x) <= 15 for x in CAPTURE_PROGRAMS)

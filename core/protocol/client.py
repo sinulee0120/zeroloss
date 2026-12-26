@@ -136,8 +136,10 @@ class NodeClient:
                     raw = resp.read()
                     break
                 # Windows says ConnectionAbortedError (WinError 10053) for the same stale
-                # connection: 2026-10-09/10 the screen's Stop failed on it twice (GAP-150)
-                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError,
+                # connection: 2026-10-09/10 the screen's Stop failed on it twice (GAP-150).
+                # HTTPException: the answer was cut off (GAP-299); it is not an OSError, and
+                # a Reset All or a stop ended half-way on it
+                except (http.client.HTTPException, BrokenPipeError, ConnectionResetError,
                         ConnectionAbortedError):  # fmt: skip
                     self._drop()
                     if attempt == 2:
@@ -182,17 +184,17 @@ class NodeClient:
     def _connect(self, timeout_s: float) -> http.client.HTTPConnection:
         """A new connection, from the local address that reached this node before
         (GAP-153). When it is refused or times out, the other local addresses are tried
-        once; OSError when none connects."""
-        source = source_pick.source_for(self.host, self.port)
+        once; OSError when none connects: the node is away, and the next try is from the
+        same address again (GAP-319)."""
+        source = source_pick.source_for(self.host)
         try:
             return self._open(source, timeout_s)
         except OSError:
-            if source is not None:
-                source_pick.forget(self.host, self.port)  # the plain route next time
-            other = source_pick.find(self.host, self.port)
-            if other is None or other == source:
+            other = source_pick.find(self.host, self.port,
+                                     every_s=source_pick.pause_s(self.host))  # fmt: skip
+            if other is None:
                 raise
-            return self._open(other, timeout_s)
+            return self._open(other, timeout_s)  # the same one: the node is back just now
 
     def _open(self, source: str | None, timeout_s: float) -> http.client.HTTPConnection:
         bind = (source, 0) if source else None

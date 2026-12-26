@@ -44,7 +44,7 @@ def test_a_windows_stop_without_a_shared_console_is_at_once(
     r.stop()
     assert time.monotonic() - t0 < 5
     gone = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True,
-                          text=True).stdout  # fmt: skip
+                          text=True, errors="replace").stdout  # fmt: skip
     assert str(pid) not in gone
 
 

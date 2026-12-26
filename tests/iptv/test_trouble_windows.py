@@ -98,13 +98,21 @@ def test_no_window_no_trouble() -> None:
 
 
 def test_missed_seconds() -> None:
-    """Loss in seconds the heartbeat missed goes to a window only if every missed
-    second is inside one."""
+    """05 5.3: loss in seconds the heartbeat missed cannot be placed: red only when every
+    missed second is outside the windows, else the window's (GAP-303: it was the other way
+    round, so a sender's fault while the Controller could not hear the PCs was the router's)."""
     w = {"sender": [(T0 + 49, T0 + 52)]}
     inside = judged(summary(lost=4), seconds(missing={50}), w)
     assert inside[0] is Color.PURPLE  # the only missed second is in the window
     both = judged(summary(lost=4), seconds(missing={50, 200}), w)
-    assert both[0] is Color.RED  # cannot tell where the 4 were lost
+    assert both[0] is Color.PURPLE  # cannot tell where the 4 were lost
+    outside = judged(summary(lost=4), seconds(missing={200, 201}), w)
+    assert outside[0] is Color.RED
+    known = judged(summary(lost=4), seconds(missing={50}, e200={"lost": 1}), w)
+    assert known[0] is Color.RED  # one of them is known, and it was outside
+    link = {"receiver_link": [(T0 + 199, T0 + 202)]}
+    assert judged(summary(lost=4), seconds(missing={50, 200}), link)[0] is Color.GREY
+    assert judged(summary(lost=4), seconds(missing={50, 200}), {**w, **link})[0] is Color.PURPLE
     tr = cell_trouble(summary(lost=4), seconds(missing={50}), w)
     assert tr is not None and (tr["unknown_lost"], tr["unknown_in"]) == (4, "sender")
 
@@ -162,6 +170,10 @@ def test_which_events_open_which_window(plan: IptvPlan) -> None:
     assert trouble_of(plan, "tx", "ZL-NET-015", tx_down) == ("sender", True)
     wifi = {"nic": "wlp4s0", "kind": "down", "after": {"ip": None, "wifi": {"bssid": None}}}
     assert trouble_of(plan, "wrx", "ZL-NET-015", wifi) is None  # AP drop: normal rules
+    with_tablet = dataclasses.replace(plan, receivers=(*plan.receivers, ("tab", 3)),
+                                      tablets={"tab": ("rx", "A1")})  # fmt: skip
+    gone = {"nic": "Wi-Fi", "kind": "down", "after": {"nic": "Wi-Fi", "up": False}}
+    assert trouble_of(with_tablet, "tab", "ZL-NET-015", gone) is None  # GAP-311: wireless too
     assert trouble_of(plan, "rx", "ZL-RCV-020", {}) is None
 
 
@@ -207,3 +219,61 @@ def test_a_burst_touching_a_sender_window_is_the_senders_all_of_it() -> None:
     assert color is Color.PURPLE and "lost 21" in why[0]
     color, why = judged(summary(lost=22), seconds(**burst, e200={"lost": 1}), w)
     assert color is Color.RED and why[0] == "network loss 1"
+
+
+def test_a_recovered_piece_has_no_seconds_only_its_start() -> None:
+    """GAP-302: the Controller was gone and nobody has its 1-second records."""
+    w = {"sender": [(T0 + 149, T0 + 154)]}
+    s = {**summary(lost=4), "trouble": cell_trouble(summary(lost=4), {}, w, T0)}
+    assert cell_color(s, 50.0)[0] is Color.PURPLE
+    assert cell_trouble(summary(lost=4), {}, w, T0 + 500.0) is None  # no window in the piece
+    assert cell_trouble(summary(lost=4), {}, w) is None  # nor without a start
+
+
+def test_packets_out_of_order_inside_a_window_are_not_the_routers() -> None:
+    """GAP-303: the sender's card in trouble sends them so; a loss there is purple, and these
+    were red, the router's (CLAUDE.md: a tool's own fault is never the DUT's)."""
+    s = summary()
+    s["loss"]["reordered_recovered"] = 4
+    at = seconds(e50={"reo": 4})
+    sender = {"sender": [(T0 + 49, T0 + 52)]}
+    color, why = judged(s, at, sender)
+    assert color is Color.PURPLE and "out of order 4" in why[0]
+    assert judged(s, at, {"receiver_link": sender["sender"]})[0] is Color.GREY
+    assert judged(s, at, {})[0] is Color.RED
+    s["loss"]["reordered_recovered"] = 5  # one more, outside
+    color, why = judged(s, seconds(e50={"reo": 4}, e200={"reo": 1}), sender)
+    assert color is Color.RED
+    assert why[0] == "packets out of order 1 (a set-top box shows a glitch)"
+
+
+def test_low_memory_and_a_capture_tool_only_mark_the_boxes(plan: IptvPlan) -> None:
+    """09 SYS-001, RCV-013 (GAP-318): yellow, and a loss is still judged as a loss."""
+    for code, kind in (("ZL-SYS-001", "memory"), ("ZL-RCV-013", "capture")):
+        assert trouble_of(plan, "tx", code, {}) == (kind, True)
+        assert trouble_of(plan, "rx", code, {}) == (kind, True)
+        assert trouble_of(plan, "stranger", code, {}) is None
+    for kind, said in (("memory", "PC low on memory for 16 s"),
+                       ("capture", "capture tool running for 16 s")):  # fmt: skip
+        w = {kind: [(T0 + 30, T0 + 45)]}
+        color, why = judged(summary(), seconds(), w)
+        assert color is Color.YELLOW and said in why
+        assert judged(summary(lost=1), seconds(e35={"lost": 1}), w)[0] is Color.RED
+        assert judged(summary(host_drops=3, lost=3), seconds(e35={"lost": 3}), w)[0] is Color.PURPLE
+
+
+def test_marks_take_nothing_from_the_other_windows() -> None:
+    """A capture tool open for the whole test and memory low for half of it: both are said,
+    and a sender's burst that ends a second past its window is still the sender's."""
+    all_box = {"capture": [(T0 - 5, float("inf"))], "memory": [(T0 + 100, float("inf"))]}
+    color, why = judged(summary(), seconds(), all_box)
+    assert color is Color.YELLOW
+    assert "capture tool running for 300 s" in why and "PC low on memory for 200 s" in why
+    burst: dict[str, Any] = {f"e{e}": {"lost": 10} for e in range(50, 55)}
+    sender = {"sender": [(T0 + 49, T0 + 52)]}
+    s = summary(lost=50)
+    alone, marked = (cell_trouble(s, seconds(**burst), w) for w in (sender, sender | all_box))
+    assert alone is not None and marked is not None
+    assert {**marked, "mem_s": 0, "cap_s": 0} == {**alone, "mem_s": 0, "cap_s": 0}
+    assert marked["sender_lost"] == 50 and marked["cap_s"] == 300
+    assert judged(s, seconds(**burst), sender | all_box)[0] is Color.PURPLE

@@ -13,6 +13,7 @@ sent before the stop are refused. The node never resumes the old run by itself.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import platform
@@ -32,7 +33,11 @@ from typing import Any
 
 from core.blocks import diag_bundle, run_storage
 from core.blocks.adb import Adb
+from core.blocks.arp_guard import AS_BEFORE, OWN_ONLY, ArpGuard
+from core.blocks.arp_probe import announce as arp_announce
 from core.blocks.arp_probe import probe as arp_probe
+from core.blocks.ask_watch import Asked, AskWatch
+from core.blocks.capture_watch import CaptureWatch
 from core.blocks.cpu_watch import CpuWatch, top_processes
 from core.blocks.discovery import Responder
 from core.blocks.link_monitor import (
@@ -41,13 +46,16 @@ from core.blocks.link_monitor import (
     LinkWatch,
     WifiEvents,
     WifiReader,
+    gateway_of,
     ipv4_netmask,
     nic_of,
     read_links,
     wifi_events_supported,
 )
+from core.blocks.memory_watch import MemoryWatch
 from core.blocks.process_runner import stop_leftovers
-from core.blocks.resource_monitor import ResourceMonitor
+from core.blocks.programs import program_names, top_memory
+from core.blocks.resource_monitor import ResourceMonitor, mem_free_pct
 from core.blocks.sleep_guard import SleepGuard
 from core.blocks.tablets import TabletError, Tablets
 from core.blocks.time_sync import TimeSyncGuard
@@ -157,6 +165,10 @@ class Node:
         self.disk_usage: Callable[[Path], Any] = shutil.disk_usage  # /v1/disk (tests swap it)
         self.disk_check_s = DISK_CHECK_S
         self._disk_level = "ok"
+        # SYS-001 and RCV-013: free memory and capture programs, during a test (09, GAP-318)
+        self.mem_free_pct: Callable[[], float | None] = mem_free_pct
+        self.memory_watch = MemoryWatch()
+        self.capture_watch = CaptureWatch(program_names)
         self.module_data: dict[str, ModuleData] = {}
         # 5-minute summaries (02 6): modules add sources; the Controller pulls with
         # GET /v1/summaries?after=<seq>. Kept on the node so a lost pull loses nothing.
@@ -225,6 +237,7 @@ class Node:
         self.local.get("/v1/desktop/status", self.desktop_status)  # 02 2-12
         self.local.get("/v1/desktop/jobs", self.desktop_jobs)
         self.local.report("/v1/desktop/report", self.desktop_report)
+        self.local.report("/v1/says", self.says)  # 02 2-12 (GAP-302)
         # USR-007: `zeroloss agent stop` on this PC, without a Controller; stopping twice
         # gives the same answer, so no command ID or generation is needed
         self.local.report("/v1/stop", lambda _: self.stop_here("this PC (zeroloss agent stop)"))
@@ -236,6 +249,11 @@ class Node:
         # test Wi-Fi for a receiver PC (02 4); on Windows the same contract (win_wifi)
         self.wifi: Any = WinWifi() if sys.platform == "win32" else WifiJoin(tmp_dir=data_dir)
         self.wan_reach = WanReach()  # GAP-158: the way to the sender, for this test only
+        # GAP-321: two cards of this PC on the router, each answering for its own address
+        # during a test; put back at the end, after a crash at the next start
+        self.arp_guard = ArpGuard(Path(data_dir) / "card-answers-held.json")
+        # GAP-322: during a test, the router asking for a receiver that does not answer
+        self.ask_watch = AskWatch(self._asked_in_vain)
         # ISP role of a sender PC (07 3.2 B); starts by itself on a router WAN port, never
         # on the Controller PC (a receiver there too, 2026-09-26: its NICs are not touched)
         auto = role != "controller" and os.environ.get("ZEROLOSS_WAN_AUTO", "1") != "0"
@@ -247,6 +265,7 @@ class Node:
         self.time_sync = TimeSyncGuard(Path(data_dir) / "time-sync-held.json")
         self.cpu_watch = CpuWatch()  # SYS-003, during a test
         self._awake_wanted = False
+        self._not_awake = ""  # why the last hold did not work (SYS-005)
         self._awake_active = False  # this node is in a test
         self._awake_asked: set[str] = set()  # wishes from the role on top (want_awake)
         self._awake_changed = threading.Event()
@@ -799,9 +818,72 @@ class Node:
             self.bus.publish(Event("ZL-INFO", "info", f"{got['done']}", data=dict(got)))
         return got
 
+    def own_card_only(self, ip: str) -> None:
+        """GAP-321 (07 6-2): while a test runs, only the card that has ``ip`` answers for it.
+        A PC on the router by cable and by Wi-Fi answers on both, and the router then sends
+        the stream to the wrong one for up to a minute. One card there: nothing to do."""
+        nic = next((x.nic for x in self.links if x.ip == ip), "")
+        prefix = _prefix_of(ip) if nic else None
+        if prefix is None:
+            return
+        net = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
+        cards = [x.nic for x in self.links if x.ip and ipaddress.ip_address(x.ip) in net]
+        got = self.arp_guard.hold(cards) if len(cards) > 1 else {}
+        held = [card for card, how in got.items() if how == OWN_ONLY]
+        if held:
+            arp_announce(nic, ip)  # the router may have the other card under it already
+            text = f"During this test {' and '.join(held)} answer for their own address only"
+            self.bus.publish(Event("ZL-INFO", "info", text, data={"cards": held}))
+        for card, how in got.items():
+            if how != OWN_ONLY:
+                self.bus.publish(Event("ZL-RCV-025", "warn", f"Cannot keep {card} to its own "
+                                       f"address ({how}): the router may send the stream to "
+                                       "another card of this PC"))  # fmt: skip
+
+    def hear_the_router_ask(self, ip: str | None, name: str) -> None:
+        """GAP-322 (07 6-3): while a test runs, hear on this PC's cable whether the router
+        asks for the receiver ``name`` at ``ip`` and gets no answer: a router that does not
+        find a receiver stops sending to it. No cable on that network: nothing to hear."""
+        for x in self.links:
+            prefix = _prefix_of(x.ip) if ip and x.ip and not x.wireless else None
+            if ip is None or prefix is None:
+                continue
+            net = ipaddress.ip_network(f"{x.ip}/{prefix}", strict=False)
+            router = gateway_of(x.nic) if ipaddress.ip_address(ip) in net else None
+            if router is None:
+                continue
+            why = self.ask_watch.listen(x.nic, router, ip, name)
+            if why:  # the test goes on without it: only the reason for a stall is not known
+                self.bus.publish(Event("ZL-INFO", "info", f"Not known in this test whether the "
+                                       f"router finds {name}: {why}"))  # fmt: skip
+            return
+
+    def _asked_in_vain(self, a: Asked) -> None:
+        now = time.monotonic()
+        data = {"device": a.name, "address": a.address, "asked": a.times,
+                "first_ago_s": round(now - a.first, 1),
+                "last_ago_s": round(now - a.last, 1)}  # fmt: skip
+        if a.over:
+            self.bus.publish(Event(
+                "ZL-INFO", "info", f"{a.name}: the router no longer asks for it (it had asked "
+                f"{a.times} times in {a.last - a.first:.0f} s)",
+                data={**data, "clears": ["ZL-NET-027"]}))  # fmt: skip
+        else:
+            self.bus.publish(Event(
+                "ZL-NET-027", "warn", f"{a.name}: the router asks for its address again and "
+                "again and gets no answer", data=data))  # fmt: skip
+
     def _release_reach(self) -> None:
+        self.ask_watch.close()
         for left in self.wan_reach.release():
             self.bus.publish(Event("ZL-NET-023", "warn", f"Route not taken away: {left}"))
+        self._cards_back()
+
+    def _cards_back(self) -> None:
+        for card, how in self.arp_guard.release().items():
+            if how != AS_BEFORE:
+                self.bus.publish(Event("ZL-RCV-025", "warn", f"{card} goes on answering for its "
+                                       f"own address only: {how}"))  # fmt: skip
 
     def safe_stop(self, reason: str, code: str = "ZL-CTL-008", level: Level = "warn") -> bool:
         """Stop every module and confirm. True when the node ends in IDLE. Only one
@@ -899,8 +981,25 @@ class Node:
             raise ZlError("DSC-012", "Request rejected", detail="reports must be a list")
         return {"accepted": self.desktop.report(str(params.get("desktop_id", "")), reports)}
 
+    def says(self, params: dict[str, Any]) -> dict[str, Any]:
+        """02 2-12: what this PC's Deployer or Agent Desktop has to tell the user. Neither is
+        read by the Controller, and their own logs nobody opens (GAP-302)."""
+        code, level = str(params.get("code", "")), params.get("level")
+        text, clears = str(params.get("text", "")).strip()[:500], params.get("clears") or []
+        known = re.fullmatch(r"ZL-[A-Z]{2,4}(-\d{3})?", code) and isinstance(clears, list)
+        if not known or not text or level not in ("info", "warn", "error"):
+            raise ZlError("DSC-012", "Request rejected", detail="code, level, text, clears")
+        data: dict[str, Any] = {"from": str(params.get("who", ""))[:40]}
+        if clears:
+            data["clears"] = [str(c) for c in clears]
+        self.bus.publish(Event(code, level, text, data=data))
+        if "ZL-SYS-005" in clears and self._not_awake:  # this node's own row stays
+            self.bus.publish(Event("ZL-SYS-005", "warn", self._not_awake))
+        return {"accepted": True}
+
     def _watchdog(self) -> None:
-        """CTL-008 (stop when the Controller is silent), RCV-008 (disk). 2026-11-21 review:
+        """CTL-008 (stop when the Controller is silent), RCV-008 (disk), SYS-001 (memory),
+        RCV-013 (capture programs). 2026-11-21 review:
         one unexpected error ended this thread, and with it the stop of a test whose
         Controller had gone -- it is said once (SYS-008) and the watch goes on."""
         next_disk = 0.0
@@ -916,6 +1015,8 @@ class Node:
                 if time.monotonic() >= next_disk:
                     next_disk = time.monotonic() + self.disk_check_s
                     self._check_disk()
+                self._check_memory()
+                self._check_captures()
             except Exception as e:
                 if not told:
                     told = True
@@ -970,6 +1071,41 @@ class Node:
                 )
             )
             self.safe_stop(f"disk space {free} MB, below {DISK_STOP_MB} MB", code="ZL-RCV-008")
+
+    def _check_memory(self) -> None:
+        """09 SYS-001: less than 15% of the memory free over a minute of a test -> a warning
+        with the programs using the most; below 5% -> stop safely, before the system ends a
+        program of its own choice. Enough again (or the test over) -> cleared."""
+        watch, testing = self.memory_watch, self.flow.state in ACTIVE
+        change = watch.update(self.mem_free_pct(), time.monotonic()) if testing else watch.reset()
+        if change is None:
+            return
+        if change == "ok":
+            text = f"Memory is back: {watch.free_pct:g}% free" if testing else "Memory watch ended"
+            self.bus.publish(Event("ZL-INFO", "info", text, data={"clears": ["ZL-SYS-001"]}))
+            return
+        top = top_memory()
+        names = ", ".join(f"{p['name']} {_size(p['mb'])}" for p in top) or "unknown"
+        said = f"{watch.free_pct:g}% free (top: {names})"
+        data = {"free_pct": watch.free_pct, "top": top}
+        if change == "low":
+            self.bus.publish(Event("ZL-SYS-001", "warn", f"Memory low: {said}", data=data))
+            return
+        text = f"Memory almost gone: {said} — stopping safely"
+        self.bus.publish(Event("ZL-SYS-001", "error", text, data=data))
+        self.safe_stop(f"memory almost gone: {said}", code="ZL-SYS-001")
+
+    def _check_captures(self) -> None:
+        """09 RCV-013: Wireshark and the like on a test PC, from the start of a test on."""
+        watch, testing = self.capture_watch, self.flow.state in ACTIVE
+        change = watch.update(time.monotonic()) if testing else watch.reset()
+        if change == "start":
+            text = f"External capture tool running: {', '.join(watch.running)}"
+            self.bus.publish(Event("ZL-RCV-013", "warn", f"{text} — it can load this PC",
+                                   data={"programs": watch.running}))  # fmt: skip
+        elif change == "end":
+            text = "External capture tool closed" if testing else "Capture tool watch ended"
+            self.bus.publish(Event("ZL-INFO", "info", text, data={"clears": ["ZL-RCV-013"]}))
 
     def _idle_stop(self, reason: str) -> None:
         for m in reversed([m for m in self.modules if m.enabled]):
@@ -1047,6 +1183,7 @@ class Node:
         try:
             self.sleep_guard.probe()
             self._time_sync_back()
+            self._cards_back()
         except Exception as e:  # 2026-11-21 review: said; the loop below still runs
             told = True
             self.bus.publish(Event("ZL-SYS-008", "warn", f"Sleep/time-sync check error: {e!r}"))
@@ -1070,9 +1207,10 @@ class Node:
             return True
         if self._awake_wanted:
             why = self.sleep_guard.hold()
+            self._not_awake = ""
             if why:
-                text = f"Could not keep this PC awake during the test: {why}"
-                self.bus.publish(Event("ZL-SYS-005", "warn", text))
+                self._not_awake = f"Could not keep this PC awake during the test: {why}"
+                self.bus.publish(Event("ZL-SYS-005", "warn", self._not_awake))
             why = self.time_sync.hold()
             if why and sys.platform != "win32":  # Windows: told in the status only
                 self.bus.publish(Event(
@@ -1144,6 +1282,10 @@ def _free_mb(path: Path) -> int | None:
         return shutil.disk_usage(path).free // (1024 * 1024)
     except OSError:
         return None
+
+
+def _size(mb: int) -> str:
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb} MB"
 
 
 def _prefix_of(ip: str) -> int | None:

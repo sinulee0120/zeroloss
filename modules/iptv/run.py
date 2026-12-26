@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any, ClassVar
 
 from core.blocks.color_judge import Color
@@ -444,6 +445,7 @@ def _tablet_start(p: IptvPlan, device: str, ch: int) -> Step:
     host, serial = p.tablets[device]
     params = {"device": device, "serial": serial, "ch": ch, "group": p.groups[ch],
               "port": p.port, "cell_s": p.cell_s, "play": True,
+              "warmup_max_s": p.warmup_max_s,
               "buffer_ms": p.buffers.get(device, p.tablet_buffer_ms)}  # fmt: skip
     if device in p.tablet_wifi:  # the Controller adds the band's password (never in the plan)
         params["bands"] = [p.tablet_wifi[device]]
@@ -793,6 +795,8 @@ def logger_reasons(rec: dict[str, Any], jitter_ms: float) -> list[str]:
         out.append("no video (0 packets)")
     if int(rec.get(k.LOST) or 0):
         out.append(f"lost {rec[k.LOST]}")
+    if reo := k.router_reordered(rec):  # the router's error too (GAP-291)
+        out.append(f"{reo} packet(s) out of order")
     if int(rec.get(k.CC_ERRORS) or 0) or int(rec.get(k.P1_ERRORS) or 0):
         out.append(f"glitch (CC {int(rec.get(k.CC_ERRORS) or 0)}, "
                    f"P1 {int(rec.get(k.P1_ERRORS) or 0)})")  # fmt: skip
@@ -804,6 +808,13 @@ def logger_reasons(rec: dict[str, Any], jitter_ms: float) -> list[str]:
     if isinstance(jit, int | float) and not isinstance(jit, bool) and jit > jitter_ms:
         out.append(f"jitter {jit:g} ms > {jitter_ms:g} ms")
     return out
+
+
+# a test PC's own state: busy, low on memory, a capture program on it (09)
+PC_TROUBLE = {"ZL-SYS-003": "busy", "ZL-SYS-001": "memory", "ZL-RCV-013": "capture"}
+# 05 5.3 "주의 표시 구간" (GAP-318): these can last the whole test and say nothing of where a
+# packet was lost, so they only mark the box (its ``trouble`` key): a loss stays a loss
+MARKS = {"memory": "mem_s", "capture": "cap_s"}
 
 
 def trouble_of(
@@ -818,8 +829,8 @@ def trouble_of(
     receivers = {d for d, _ in p.receivers}
     if code == "ZL-RCV-006" and device in receivers:
         return "screen", True  # until the Desktop says the screen is back
-    if code == "ZL-SYS-003" and (device == p.sender or device in receivers):
-        return "busy", True  # until "PC no longer busy" clears it
+    if code in PC_TROUBLE and (device == p.sender or device in receivers):
+        return PC_TROUBLE[code], True  # until the PC says it is over
     if device == p.sender and code in SENDER_TROUBLE:
         return "sender", code == "ZL-SND-005"
     if device == p.sender and code == "ZL-SND-017":
@@ -830,7 +841,8 @@ def trouble_of(
     until_up = data.get("kind") != "flap"  # a flap is down and up in one reading
     if device == p.sender and device not in receivers:
         return "sender", until_up
-    if device in receivers and "wifi" not in after and ip != "wifi":
+    wireless = "wifi" in after or ip == "wifi" or device in p.tablets  # a tablet always is
+    if device in receivers and not wireless:
         return "receiver_link", until_up
     return None
 
@@ -870,6 +882,23 @@ def second_records(p: IptvPlan, device: str, module_data: dict[str, Any]
     return out
 
 
+# 257 receivers in the kept reports: median 5.0-5.8 s, 9 in 10 between 4 and 10 s
+START_TO_ZERO_S = 5.0
+
+
+def receiver_began(events: list[dict[str, Any]], device: str, ch: Any) -> float | None:
+    """About when this receiver's second 0 was, on the run clock, for a recovered test with
+    no timeline.json yet: ``START_TO_ZERO_S`` after its start step was done."""
+    at = [
+        ((e.get("data") or {}).get("ch"), float(e["run_s"]))
+        for e in events
+        if e.get("device") == device and isinstance(e.get("run_s"), int | float)
+        and str((e.get("data") or {}).get("step")).endswith(("/receiver/start", "/tablet/start"))
+    ]  # fmt: skip
+    done = next((t for c, t in at if c == ch), at[0][1] if at else None)
+    return None if done is None else done + START_TO_ZERO_S
+
+
 def second_evidence(rec: dict[str, Any]) -> list[str]:
     """What the receiving PC itself counted in one troubled second, in words (GAP-148/149,
     from the RealTest reference's host_path_notes / air_side_notes): evidence attached to
@@ -886,6 +915,15 @@ def second_evidence(rec: dict[str, Any]) -> list[str]:
         out.append(f"this PC's network card counted {ne} receive error(s)")
     if isinstance(ub, int) and ub > 0:
         out.append(f"this PC's UDP receive buffers overflowed {ub} time(s) (whole PC)")
+    if (reo := k.router_reordered(rec)) > 0:  # GAP-287: said before the player is
+        out.append(f"{reo} packet(s) came out of order: the router did not send them in order "
+                   "(a set-top box shows a glitch)")  # fmt: skip
+    if (own := int(rec.get(k.OTHER_CARD_REORDERED) or 0)) > 0:  # GAP-321
+        out.append(f"{own} packet(s) came out of order as the stream moved to another network "
+                   "card of this PC: not the router's order")  # fmt: skip
+    elif (by := int(rec.get(k.OTHER_CARD) or 0)) > 0:
+        out.append(f"{by} packet(s) came in by another network card of this PC, not the one "
+                   "under test")  # fmt: skip
     out += _player_side(rec)
     scans = rec.get(k.WIFI_SCANS)
     if isinstance(scans, int) and scans > 0:  # 2026-10-24: a tablet's own timer scan
@@ -915,7 +953,8 @@ def _player_side(rec: dict[str, Any]) -> list[str]:
     pb = rec.get(k.PLAYBACK)
     drops = int(rec.get(k.PLAY_DROPPED) or 0)
     trouble = drops > 0 or (pb is not None and pb not in ("ok", "buffering", "none"))
-    counts = (rec.get(k.LOST), rec.get(k.CC_ERRORS), rec.get(k.P1_ERRORS))
+    counts = (rec.get(k.LOST), rec.get(k.CC_ERRORS), rec.get(k.P1_ERRORS),
+              rec.get(k.REORDERED))  # fmt: skip
     clean = all(int(x or 0) == 0 for x in counts) and int(rec.get(k.RECEIVED) or 0) > 0
     if not trouble or not clean:
         return []
@@ -959,7 +998,7 @@ Windows = dict[str, list[tuple[float, float]]]  # kind -> [(from, to)] in Contro
 
 
 def _whole_bursts(kinds: dict[int, str | None], seconds: dict[int, Any]) -> None:
-    """A run of trouble seconds (loss, P1, or no record) touching a sender or receiving
+    """A run of trouble seconds (loss, P1, out of order, no record) touching a sender or receiving
     link window is that trouble's, all of it (2026-11-01 R20261031-223311: an 11 s netem
     on the sender's card was the sender's for 11 s, but 72-143 lost packets of the same
     burst fell just past the window and kept the box red; user: "지금은 라우터 문제가
@@ -967,7 +1006,7 @@ def _whole_bursts(kinds: dict[int, str | None], seconds: dict[int, Any]) -> None
 
     def bad(e: int) -> bool:
         rec = seconds[e][1] if e in seconds else None
-        return rec is None or bool(int(rec.get("lost") or 0) or int(rec.get("p1") or 0))
+        return rec is None or any(int(rec.get(x) or 0) for x in (k.LOST, k.P1_ERRORS, k.REORDERED))
 
     order = sorted(kinds)
     run: list[int] = []
@@ -985,42 +1024,51 @@ def _whole_bursts(kinds: dict[int, str | None], seconds: dict[int, Any]) -> None
 
 
 def cell_trouble(
-    summary: dict[str, Any], seconds: Seconds, windows: Windows
+    summary: dict[str, Any], seconds: Seconds, windows: Windows, began: float | None = None
 ) -> dict[str, Any] | None:
     """05 5.3 "문제 구간으로 나누기" for one cell: what fell inside the trouble windows
     (Controller times), from the receiver's 1-second records. ``None`` when no window
     touches the cell. Seconds the heartbeat missed take their time from a neighbour;
-    their loss (summary total - known seconds) goes to a window only if every missed
-    second is inside one (else it stays with the network)."""
+    their loss (summary total - known seconds) cannot be told apart: it stays with the
+    network only if every missed second is outside the windows, else it is the window's
+    (GAP-303: it was the other way round, so a sender's trouble while the Controller could
+    not hear the PCs was red). ``began``: when the receiver's second 0 was, for a recovered
+    test, whose seconds are all missed."""
     start = int(summary.get("start_elapsed_s") or 0)
     dur = int(summary.get("duration_s") or 0)
-    known = sorted(e for e in seconds if start <= e < start + dur)
-    if dur <= 0 or not windows or not seconds:
+    if dur <= 0 or not windows or (not seconds and began is None):
         return None
     anchors = sorted(seconds)
 
     def time_of(e: int) -> float:
+        if not anchors:
+            return float(began or 0.0) + e
         near = min(anchors, key=lambda k: abs(k - e))
         return seconds[near][0] + (e - near)
 
-    def kind_at(t: float) -> str | None:
-        for kind in ("sender", "receiver_link", "sender_slow", "busy", "screen"):
-            if any(t0 <= t <= t1 for t0, t1 in windows.get(kind, [])):
-                return kind
-        return None
+    def within(kind: str, t: float) -> bool:
+        return any(t0 <= t <= t1 for t0, t1 in windows.get(kind, []))
 
+    def kind_at(t: float) -> str | None:
+        kinds = ("sender", "receiver_link", "sender_slow", "busy", "screen")
+        return next((kind for kind in kinds if within(kind, t)), None)
+
+    at = {e: time_of(e) for e in range(start, start + dur)}
     out: dict[str, Any] = {
-        "sender_s": 0, "sender_lost": 0, "sender_p1": 0, "link_s": 0, "link_lost": 0,
-        "link_p1": 0, "slow_s": 0, "busy_s": 0, "screen_s": 0, "jitter_outside_ms": None,
+        "sender_s": 0, "sender_lost": 0, "sender_p1": 0, "sender_reo": 0, "link_s": 0,
+        "link_lost": 0, "link_p1": 0, "link_reo": 0, "slow_s": 0, "busy_s": 0, "screen_s": 0,
+        **{key: sum(within(kind, t) for t in at.values()) for kind, key in MARKS.items()},
+        "jitter_outside_ms": None,
         "unknown_lost": 0,
         "unknown_in": None,
     }  # fmt: skip
     jit_out: list[float] = []
     jit_all: list[float] = []
-    lost_known = 0
+    lost_known = p1_known = reo_known = 0
     missing_kinds: set[str | None] = set()
-    kinds = {e: kind_at(time_of(e)) for e in range(start, start + dur)}
-    _whole_bursts(kinds, seconds)
+    kinds = {e: kind_at(t) for e, t in at.items()}
+    if seconds:  # with none at all there is no burst to follow
+        _whole_bursts(kinds, seconds)
     for e in range(start, start + dur):
         kind = kinds[e]
         rec = seconds[e][1] if e in seconds else None
@@ -1028,17 +1076,20 @@ def cell_trouble(
             missing_kinds.add(kind if kind in ("sender", "receiver_link") else None)
         lost = int((rec or {}).get("lost") or 0)
         p1 = int((rec or {}).get("p1") or 0)
-        lost_known += lost
+        reo = k.router_reordered(rec or {})  # the PC's own are judged apart (GAP-321)
+        lost_known, p1_known, reo_known = lost_known + lost, p1_known + p1, reo_known + reo
         if rec is not None and isinstance(rec.get("jit"), int | float):
             jit_all.append(float(rec["jit"]))
         if kind == "sender":
             out["sender_s"] += 1
             out["sender_lost"] += lost
             out["sender_p1"] += p1
+            out["sender_reo"] += reo
         elif kind == "receiver_link":
             out["link_s"] += 1
             out["link_lost"] += lost
             out["link_p1"] += p1
+            out["link_reo"] += reo
         else:
             if kind == "sender_slow":
                 out["slow_s"] += 1
@@ -1048,20 +1099,25 @@ def cell_trouble(
                 out["screen_s"] += 1
             if rec is not None and isinstance(rec.get("jit"), int | float):
                 jit_out.append(float(rec["jit"]))
-    if not any(out[k] for k in ("sender_s", "link_s", "slow_s", "busy_s", "screen_s")):
+    if not any(out[k] for k in ("sender_s", "link_s", "slow_s", "busy_s", "screen_s",
+                                *MARKS.values())):  # fmt: skip
         return None
-    total = int((summary.get("loss") or {}).get("lost") or 0)
-    unknown = max(0, total - lost_known)
-    inside = missing_kinds - {None}
+    loss = summary.get("loss") or {}
+    unknown = max(0, int(loss.get("lost") or 0) - lost_known)
     out["unknown_lost"] = unknown
-    if unknown and missing_kinds and None not in missing_kinds and len(inside) == 1:
-        (where,) = inside
-        out["unknown_in"] = "sender" if where == "sender" else "link"
-        out["sender_lost" if where == "sender" else "link_lost"] += unknown
-    if known and (out["sender_s"] or out["link_s"]):
-        outside = max(jit_out) if jit_out else 0.0
+    if inside := missing_kinds - {None}:  # the sender's first, as the colours go
+        where = "sender" if "sender" in inside else "link"
+        out["unknown_in"] = where if unknown else None
+        out[f"{where}_lost"] += unknown
+        p1_all = int((summary.get("ts") or {}).get("p1_errors") or 0)
+        out[f"{where}_p1"] += max(0, p1_all - p1_known)
+        reo_all = int(loss.get("reordered_recovered") or 0) - int(
+            (summary.get("receiver") or {}).get("other_card_reordered") or 0)  # fmt: skip
+        out[f"{where}_reo"] += max(0, reo_all - reo_known)
+    if out["sender_s"] or out["link_s"]:
+        outside = max(jit_out, default=0.0)
         summary_max = float((summary.get("jitter") or {}).get("max_ms") or 0.0)
-        if summary_max > max(jit_all, default=0.0) and None in missing_kinds:
+        if summary_max > max(jit_all, default=0.0) and missing_kinds and not inside:
             outside = max(outside, summary_max)  # the peak was in a missed second outside
         out["jitter_outside_ms"] = round(outside, 3)
     return out
@@ -1092,28 +1148,34 @@ def cell_color(summary: dict[str, Any], jitter_warn_ms: float) -> tuple[Color, t
         host_drops=int((summary.get("receiver") or {}).get("host_drops") or 0),
         scan_lost=int((summary.get("receiver") or {}).get("scan_lost") or 0),
         down_s=int((summary.get("receiver") or {}).get("down_s") or 0),
+        card_s=int((summary.get("receiver") or {}).get("other_card_s") or 0),
+        card_reo=int((summary.get("receiver") or {}).get("other_card_reordered") or 0),
         jitter_max_ms=float(jit.get("max_ms") or 0.0),
         pdv_pp_ms=_pdv(jit), wireless=bool(summary.get("wifi")),
         p1_errors=int((summary.get("ts") or {}).get("p1_errors") or 0),
         reordered=int(loss.get("reordered_recovered") or 0),
         sender_s=int(tr.get("sender_s") or 0), sender_lost=int(tr.get("sender_lost") or 0),
-        sender_p1=int(tr.get("sender_p1") or 0), link_s=int(tr.get("link_s") or 0),
-        link_lost=int(tr.get("link_lost") or 0), link_p1=int(tr.get("link_p1") or 0),
+        sender_p1=int(tr.get("sender_p1") or 0), sender_reo=int(tr.get("sender_reo") or 0),
+        link_s=int(tr.get("link_s") or 0), link_lost=int(tr.get("link_lost") or 0),
+        link_p1=int(tr.get("link_p1") or 0), link_reo=int(tr.get("link_reo") or 0),
         slow_s=int(tr.get("slow_s") or 0), busy_s=int(tr.get("busy_s") or 0),
         screen_s=int(tr.get("screen_s") or 0),
+        mem_s=int(tr.get("mem_s") or 0), cap_s=int(tr.get("cap_s") or 0),
         jitter_outside_ms=tr.get("jitter_outside_ms"),
         join_failures=int((summary.get("channel") or {}).get("join_failures") or 0),
         leave_not_processed=int((summary.get("channel") or {}).get("leave_not_processed") or 0),
         playback_issue_with_clean_packets=_playback_issue(summary),
+        not_playing_s=int((summary.get("playback") or {}).get("not_playing_s") or 0),
     )  # fmt: skip
     r = judge_cell(c, jitter_warn_ms)
     return r.color, r.reasons
 
 
 def _playback_issue(summary: dict[str, Any]) -> bool:
-    """05 4.6 (GAP-152): the player froze, dropped, decoded damaged frames or was
-    restarted while the packets were clean (no loss, no P1 error) — a receiver-side
-    warning, never the router's fault."""
+    """05 4.6 (GAP-152): the player froze, dropped, decoded damaged frames, was restarted
+    or showed nothing (GAP-305: a freeze is counted where it began, so a box dark from its
+    first second on was green) while the packets were clean (no loss, no P1 error) — a
+    receiver-side warning, never the router's fault."""
     pb = summary.get("playback") or {}
     loss = summary.get("loss") or {}
     # GAP-271: packets out of order are the router's (red), not clean
@@ -1122,7 +1184,7 @@ def _playback_issue(summary: dict[str, Any]) -> bool:
     # 2026-12-04 (R20261204-230451): a second with no packets is no clean second; a gap's
     # loss is counted when it ends, maybe in the next cell
     clean = clean and (summary.get("bitrate_bps") or {}).get("min") != 0
-    issues = ("freezes", "frame_drops", "decoder_errors", "player_restarts")
+    issues = ("freezes", "frame_drops", "decoder_errors", "player_restarts", "not_playing_s")
     return clean and any(int(pb.get(x) or 0) > 0 for x in issues)
 
 
@@ -1147,7 +1209,38 @@ def device_totals(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "loss_total": sum(int((s.get("loss") or {}).get("lost") or 0) for s in summaries),
         "jitter_max_ms": max(jit, default=None),
+        "playback_note": _playback_note(summaries),
     }
+
+
+def _playback_note(summaries: list[dict[str, Any]]) -> str | None:
+    """The report's playback item (09 RCV-020, TAB-016; GAP-305): what the player itself said
+    over the whole test, whoever caused it. Empty: no trouble. None: playback was off."""
+    kept = [p for s in summaries if (p := s.get("playback"))]
+    if not kept:
+        return None
+    n = {key: sum(int(p.get(key) or 0) for p in kept) for key in (*PLAYBACK_ISSUES, "freeze_s")}
+
+    def many(count: int, what: str) -> str:
+        return f"{count} {what}{'' if count == 1 else 's'}"
+
+    out = []
+    if n["not_playing_s"]:
+        out.append(f"not playing {timedelta(seconds=n['not_playing_s'])}")
+    if n["freeze_s"]:
+        times = f" ({many(n['freezes'], 'time')})" if n["freezes"] else ""
+        out.append(f"frozen {timedelta(seconds=n['freeze_s'])}{times}")
+    elif n["freezes"] and not n["not_playing_s"]:  # an earlier build's: no seconds kept
+        out.append(f"froze {many(n['freezes'], 'time')}")
+    if n["frame_drops"]:
+        out.append(f"{many(n['frame_drops'], 'frame')} dropped")
+    if n["decoder_errors"]:
+        out.append(many(n["decoder_errors"], "decoder error"))
+    if n["audio_underruns"]:
+        out.append(many(n["audio_underruns"], "sound gap"))
+    if n["player_restarts"]:
+        out.append(f"restarted {many(n['player_restarts'], 'time')}")
+    return " · ".join(out)
 
 
 def cell_values(summary: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1156,7 +1249,9 @@ def cell_values(summary: dict[str, Any]) -> list[dict[str, Any]]:
     each 5 minutes' max jitter and loss"; RealTest iptv_quality_report):
     loss count and rate, MLR (RFC 4445: lost per measured second), jitter, bitrate avg and
     min, packets, and the sequence counters R/D/L/G/E. A value not measured is None, never
-    0. The Controller shows them without knowing the fields (layering rule)."""
+    0. The Controller shows them without knowing the fields (layering rule).
+    A wireless receiver's box begins with its lowest RSSI and Wi-Fi rate (11-ui 3, GAP-306);
+    ``why``: said before the reasons of a red or yellow box."""
     loss, jit = summary.get("loss") or {}, summary.get("jitter") or {}
     br = summary.get("bitrate_bps") or {}
     ts = summary.get("ts") or {}
@@ -1169,7 +1264,13 @@ def cell_values(summary: dict[str, Any]) -> list[dict[str, Any]]:
     def item(key: str, label: str, unit: str, value: Any, bad: bool = False) -> dict[str, Any]:
         return {"key": key, "label": label, "unit": unit, "value": value, "bad": bad}
 
+    on = summary.get("wifi")
+    signal = [] if not on else [
+        {**item("rssi_min", "RSSI min", "dBm", on.get("rssi_dbm_min")), "why": True},
+        item("wifi_rate_min", "Wi-Fi rate min", "Mbps", on.get("link_mbps_min")),
+    ]  # fmt: skip
     return [
+        *signal,
         item("lost", "Lost", "", None if lost is None else int(lost), True),
         item(
             "loss_pct",
@@ -1201,7 +1302,8 @@ def cell_values(summary: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-PLAYBACK_ISSUES = ("freezes", "frame_drops", "audio_underruns", "player_restarts")
+PLAYBACK_ISSUES = ("freezes", "frame_drops", "decoder_errors", "audio_underruns",
+                   "player_restarts", "not_playing_s")  # fmt: skip
 
 
 def baseline_of(plan: IptvPlan, device: str, summaries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1435,10 +1537,17 @@ def _item(
 def _second_color(last: dict[str, Any], jitter_warn_ms: float) -> tuple[str, str]:
     lost = int(last.get(k.LOST) or 0)
     hd = last.get(k.HOST_DROPS)
-    if lost:
-        if isinstance(hd, int) and hd >= lost:
-            return "purple", f"{lost} packets lost in the last second, all dropped by the receiver"
+    own = isinstance(hd, int) and hd >= lost  # all dropped by the receiver itself
+    if lost and not own:
         return "red", f"{lost} packets lost in the last second"
+    # as the closed cell (GAP-271, 287), also when the receiver dropped some (GAP-303)
+    if reo := k.router_reordered(last):
+        return "red", f"{reo} packets out of order in the last second"
+    if own_reo := int(last.get(k.OTHER_CARD_REORDERED) or 0):  # GAP-321
+        return "purple", (f"{own_reo} packets out of order in the last second: the stream moved "
+                          "to another network card of this PC")  # fmt: skip
+    if lost:
+        return "purple", f"{lost} packets lost in the last second, all dropped by the receiver"
     jit = float(last.get(k.JITTER_MS) or 0.0)
     if jit >= jitter_warn_ms:
         return "yellow", f"Jitter {jit:g} ms is at or above the warning level {jitter_warn_ms:g} ms"
@@ -1551,7 +1660,9 @@ LIVE_COLUMNS: list[dict[str, Any]] = [
     {"key": k.P1_ERRORS, "label": "TR 101 290 P1", "unit": "", "cell": "sum", "total": True,
      "warn": True},
     {"key": k.DUPLICATES, "label": "Duplicates", "unit": "", "cell": "sum", "total": True},
-    {"key": k.REORDERED, "label": "Reordered", "unit": "", "cell": "sum", "total": True},
+    {"key": k.REORDERED, "label": "Reordered", "unit": "", "cell": "sum", "total": True,
+     "bad": True, "router": True,  # never the receiver's side (GAP-303) ...
+     "own": k.OTHER_CARD_REORDERED},  # ... but for its share of a move between cards (GAP-321)
     {"key": k.PLAYBACK, "label": "Playback", "unit": "", "now": True, "text": True,
      "ok": ["ok"], "receiver": True},
     {"key": k.PLAY_DROPPED, "label": "Dropped frames", "unit": "", "cell": "sum",
@@ -1590,6 +1701,7 @@ class IptvRun:
     on_test_nic = staticmethod(on_test_nic)
     second_records = staticmethod(second_records)
     cell_trouble = staticmethod(cell_trouble)
+    receiver_began = staticmethod(receiver_began)
     receiver_minimum_met = staticmethod(receiver_minimum_met)
     device_totals = staticmethod(device_totals)
     second_evidence = staticmethod(second_evidence)
@@ -1597,6 +1709,7 @@ class IptvRun:
     # 2026-10-09: one second at -1.0 % made a box yellow ("sender slow for 3 s") twice in
     # a 40-minute run; as the RealTest reference's bitrate floor, 3 seconds in a row
     trouble_min_run: ClassVar[dict[str, int]] = {"sender_slow": 3}
+    trouble_marks: ClassVar[frozenset[str]] = frozenset(MARKS)
     cell_values = staticmethod(cell_values)
     live_row = staticmethod(live_row)
     link_need = staticmethod(link_need)

@@ -9,6 +9,7 @@ RUNNING from the start of a list until the Controller stops it — a finished li
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sys
@@ -133,13 +134,14 @@ class ThroughputModule:
         return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
 
     def _wifi_keep(self, kept: dict[str, str]) -> None:
-        try:
-            if kept:
-                self.wifi_kept.write_text(json.dumps(kept), encoding="utf-8")
-            else:
-                self.wifi_kept.unlink(missing_ok=True)
-        except OSError:
-            pass
+        """The record whole or as it was, and OSError raised (GAP-298): a full disk emptied
+        it and said nothing, so a card stayed on the test's network after a restart."""
+        if not kept:
+            self.wifi_kept.unlink(missing_ok=True)
+            return
+        tmp = self.wifi_kept.with_name(self.wifi_kept.name + ".tmp")
+        tmp.write_text(json.dumps(kept), encoding="utf-8")
+        tmp.replace(self.wifi_kept)
 
     def _wifi_restore(self) -> dict[str, dict[str, Any]]:
         """Each Wi-Fi card a test moved to a band network, back on the one it was on."""
@@ -159,7 +161,8 @@ class ThroughputModule:
             out[nic] = {"ok": bool(back.get("back")), "why": back.get("why")}
             if back.get("back"):
                 del kept[nic]
-        self._wifi_keep(kept)
+        with contextlib.suppress(OSError):  # still recorded: only put back once more
+            self._wifi_keep(kept)
         return out
 
     def clean_check(self) -> list[str]:
@@ -247,6 +250,7 @@ class ThroughputModule:
                 self._busy()
                 return {"cases": len(cfg.cases)}
             self.node.reach_sender(cfg.server, cfg.bind)  # GAP-158: iperf3 -c over the router
+            self.node.own_card_only(cfg.bind)  # GAP-321
             changes = any(c.get("phase") == OWN_MODES for c in cfg.cases) or (
                 cfg.kind == "wifi" and cfg.wifi_settings and bool(cfg.bands))  # fmt: skip
             if isinstance(self.cards, WinNicSpeed) and changes:
@@ -343,7 +347,7 @@ class ThroughputModule:
                 before: str | None = card.connection_of(nic)
                 kept = module._wifi_kept_now()
                 if before and nic not in kept:  # the network to go back to, kept on disk
-                    module._wifi_keep({**kept, nic: before})
+                    module._wifi_keep({**kept, nic: before})  # else the list ends, unmoved
                 return before
 
             def join_band(self, nic: str, ssid: str, bssid: str, security: str = "Open",
@@ -379,7 +383,8 @@ class ThroughputModule:
                     node.wan_reach.ensure(server, nic)
                     kept = module._wifi_kept_now()
                     kept.pop(nic, None)
-                    module._wifi_keep(kept)
+                    with contextlib.suppress(OSError):  # as in _wifi_restore
+                        module._wifi_keep(kept)
                 return got
 
         return Wifi()
@@ -393,7 +398,12 @@ class ThroughputModule:
             if x.nic != nic and w is not None and w.band == "2.4GHz":
                 text = (f"this PC's other Wi-Fi card {x.nic} (ch {w.channel}) is on 2.4 GHz too "
                         "and may drop during the 2.4 GHz cases")  # fmt: skip
-                said = {"module": "throughput", "nic": x.nic}
+                # GAP-309: this code's own words are about the router moving its channel
+                said = {"module": "throughput", "nic": x.nic,
+                        "why": "Two Wi-Fi cards a few cm apart on one band can hold each other "
+                               "up; the other card can lose its network for a while.",
+                        "fix": "Put that card on 5 GHz or turn it off for the 2.4 GHz cases. "
+                               "The results are of the test card only."}  # fmt: skip
                 self.node.bus.publish(Event("ZL-NET-016", "warn", text, data=said))
                 return text
         return ""

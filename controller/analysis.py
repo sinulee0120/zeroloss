@@ -3,8 +3,8 @@
 
 One job: read a finished run's folder (plan, 5-minute summaries, events, timeline and
 the fetched records), let its module find cause candidates again with the records, and
-rewrite only ``analysis``·``analysis_missing``·``analysis_pass`` in ``summary.json``
-and the report page. The verdict is never touched.
+rewrite only the ``KEYS`` below in ``summary.json`` and the report page. The verdict is
+never touched.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from core.modules.registry import load_run_entry
 from core.protocol.envelope import ZlError
 from core.records.jsonl import read_jsonl
 
-KEYS = ("analysis", "analysis_missing", "analysis_pass")
+KEYS = ("analysis", "analysis_missing", "analysis_notes", "analysis_pass")
 
 
 def seconds_of(raw: Path) -> dict[str, list[dict[str, Any]]]:

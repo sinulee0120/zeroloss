@@ -397,3 +397,34 @@ def test_the_node_may_hand_a_wifi_card_to_its_own_wpa_supplicant() -> None:
     from agent.deployer.nodesetup import POLKIT_RULE
 
     assert "org.freedesktop.NetworkManager.network-control" in POLKIT_RULE
+
+
+def test_removal_gives_back_what_a_test_held(tmp_path: Path) -> None:
+    """GAP-302: only the apt file went; snaps stayed held and the PC's daily jobs stayed off
+    when the package was removed within 5 minutes of a test."""
+    paths, fake = NodePaths(tmp_path), FakeSystem()
+    apt = paths.at("/etc/apt/apt.conf.d")
+    apt.mkdir(parents=True)
+    node_setup(paths, fake)
+    held = [apt / "99zeroloss-test-hold", paths.deployer / "snap-held",
+            paths.deployer / "timers-held"]  # fmt: skip
+    for f in held:
+        f.write_text("man-db.timer\n", encoding="utf-8")
+    fake.calls.clear()
+    assert node_remove(paths, fake)["left"] == [] and not any(f.exists() for f in held)
+    assert ["systemctl", "start", "man-db.timer"] in fake.calls
+    assert ["snap", "refresh", "--unhold"] in fake.calls
+
+
+def test_a_removal_goes_on_when_they_cannot_be_given_back(tmp_path: Path) -> None:
+    class NoSnap(FakeSystem):
+        def run(self, argv: list[str]) -> tuple[int, str]:
+            if argv[0] == "snap":
+                raise FileNotFoundError("snap")
+            return super().run(argv)
+
+    paths, fake = NodePaths(tmp_path), NoSnap()
+    node_setup(paths, fake)
+    (paths.deployer / "snap-held").write_text("210h\n", encoding="utf-8")
+    left = node_remove(paths, fake)["left"]
+    assert any("snap" in x for x in left) and not paths.sysctl_file.exists()

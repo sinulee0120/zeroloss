@@ -151,6 +151,10 @@ function wifiBits(last,parts){var bits=[];parts.forEach(function(p){var v=last[p
 function wifiLine(last,parts){var bits=wifiBits(last,parts);
  return bits.length?"Receives on: Wi-Fi (its own) · "+bits.join(" · "):"";}
 function present(cols,recs){return cols.filter(function(c){return recs.some(function(r){return r[c.key]!==undefined&&r[c.key]!==null;});});}
+/* GAP-306: the values of every box shown, in the module's order: the first box alone can be
+   grey (no values), which left the table without a column */
+function unite(boxes){var out=[];boxes.forEach(function(c){var at=0;(c.values||[]).forEach(function(v){
+ var i=out.map(function(x){return x.key;}).indexOf(v.key);if(i<0){out.splice(at,0,v);at+=1;}else at=i+1;});});return out;}
 function trouble(cols,r){return cols.some(function(c){var v=num(c,r[c.key]);return isBad(c,v)||isWarn(c,v);});}
 /* GAP-129: the boxes by the date and time on the clock ("14:30", "10-09 14:30",
    "2026-10-09 14:30") and only those with trouble; kept across the 1-second redraws */
@@ -215,14 +219,15 @@ function strips(series,cols,cellsOf){var box=el("div","chart");box.appendChild(e
   for(var k=0;k<=4;k++){var te=e0+(span-1)*k/4;add("text",{x:X(te),y:H-4,"text-anchor":k===0?"start":k===4?"end":"middle","font-size":11,fill:"var(--muted)"}).textContent=hhmmss(Math.round(te));}});
  return box;}
 function together(d){var eps=[];d.receivers.forEach(function(r){var s=r.e_shift||0;(r.episodes||[]).forEach(function(x){
-  eps.push({a:x.start_e+s,b:x.end_e+s,dev:r.device,ch:r.ch,what:x.what||[]});});});
+  eps.push({a:x.start_e+s,b:x.end_e+s,dev:r.device,ch:r.ch,what:x.what||[],rt:x.router});});});
  eps.sort(function(p,q){return p.a-q.a;});var groups=[];
- eps.forEach(function(x){var g=groups[groups.length-1];if(g&&x.a<=g.b+2){g.b=Math.max(g.b,x.b);g.who[x.dev]=x.ch;x.what.forEach(function(w){if(g.what.indexOf(w)<0)g.what.push(w);});}
-  else{var w={};w[x.dev]=x.ch;groups.push({a:x.a,b:x.b,who:w,what:x.what.slice()});}});
+ eps.forEach(function(x){var g=groups[groups.length-1];if(g&&x.a<=g.b+2){g.b=Math.max(g.b,x.b);g.rt=g.rt||x.rt;g.who[x.dev]=x.ch;x.what.forEach(function(w){if(g.what.indexOf(w)<0)g.what.push(w);});}
+  else{var w={};w[x.dev]=x.ch;groups.push({a:x.a,b:x.b,who:w,rt:x.rt,what:x.what.slice()});}});
  var n=d.receivers.length;return groups.map(function(g){var who=Object.keys(g.who),chs=[];who.forEach(function(k){if(chs.indexOf(g.who[k])<0)chs.push(g.who[k]);});
   var onCh=d.receivers.filter(function(r){return chs.indexOf(r.ch)>=0;}).length,side;
   if(who.length===n)side="All "+n+" at once: the router or the sender side";
   else if(who.length>=2&&who.length===onCh)side="All on CH"+chs.join("/")+" at once: the router or the sender side";
+  else if(g.rt)side="The router: it sent packets out of order";
   else if(onCh>=2)side="Only "+who.join(", ")+": that receiver's side (its Wi-Fi, place or player)";
   else side="";return {a:g.a,b:g.b,who:who,chs:chs,what:g.what,side:side};});}
 function overview(d,allCols,lines){var box=document.getElementById("ov");box.textContent="";
@@ -355,8 +360,8 @@ function render(d){window.LAST=d;PENDING=[];if(d.elapsed_s!==undefined&&d.state=
       every box as a row with its values, newest first; From/To and problems only apply */
    var pick=cells.filter(function(c){var a=c.index*cell,b=a+cell;return (F.from===null||b>F.from)&&(F.to===null||a<F.to)&&(!F.bad||c.color!=="green");});
    var SEQ=["reordered","duplicates","late","gaps","cc_errors"];  /* one Seq R/D/L/G/E column, as the reference */
-   var vcols=((cells[0]||{}).values||[]).filter(function(v){return SEQ.indexOf(v.key)<0;});
-   var hasSeq=((cells[0]||{}).values||[]).some(function(v){return SEQ.indexOf(v.key)>=0;});
+   var vals=unite(cells),vcols=vals.filter(function(v){return SEQ.indexOf(v.key)<0;});
+   var hasSeq=vals.some(function(v){return SEQ.indexOf(v.key)>=0;});
    var bw=el("div","wide"),bt=el("table"),bh=el("tr");
    ["Began","Run time","Box"].concat(vcols.map(function(v){return v.label+(v.unit?" ("+v.unit+")":"");})).concat(hasSeq?["Seq R/D/L/G/E"]:[]).concat(["Why"]).forEach(function(x){var th=el("th",null,x);if(x.indexOf("Seq")===0)th.title="reordered / duplicates / late / gaps / TS CC errors";bh.appendChild(th);});bt.appendChild(bh);
    if(!pick.length){var tr0=el("tr");tr0.appendChild(el("td",null,"No box in this choice."));bt.appendChild(tr0);}

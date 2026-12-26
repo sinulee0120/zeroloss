@@ -24,7 +24,8 @@ Run = Callable[[list[str]], str]
 
 def _run(argv: list[str]) -> str:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
+        done = subprocess.run(argv, capture_output=True, text=True,
+                              errors="replace", timeout=TIMEOUT_S,
                               check=False)  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return ""

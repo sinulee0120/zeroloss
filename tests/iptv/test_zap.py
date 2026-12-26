@@ -118,9 +118,10 @@ def test_summary_wifi_from_the_seconds_and_none_when_wired() -> None:
         pieces += s.add(sec(e, 1, **w, **{k.RSSI_DBM: rssi, k.WIFI_MBPS: mbps, k.WIFI_CH: ch},
                             **extra))  # fmt: skip
     pieces += s.flush()
-    got = shape(pieces[0], None, False)["wifi"]
+    got = shape(pieces[0], None, False, bssid="02:00:5e:00:00:01")["wifi"]
     want = {"rssi_dbm_min": -41, "link_mbps_min": 650.0, "band": "5GHz", "channel": 40,
-            "width_mhz": 80, "channel_changes": 1, "bssid_changes": 1}  # fmt: skip
+            "width_mhz": 80, "bssid": "02:00:5e:00:00:01", "channel_changes": 1,
+            "bssid_changes": 1}  # fmt: skip
     assert got == want
     wired = make_summarizer(cell_s=10)
     parts = wired.add(sec(0, 1)) + wired.flush()

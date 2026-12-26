@@ -20,6 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from core.blocks.link_monitor import about_wifi
 from core.events.bus import Event, utc_now
 
 _FILE = Path(__file__).with_name("catalog.json")
@@ -71,6 +72,19 @@ class ActionBoard:
         self._on_done(copy, "human")
         return True
 
+    def choice_done(self, key: str, choice: str) -> None:
+        """One choice of an action that gathers them (``adds_choices``) was carried out: its
+        button goes, and with the last one the action is done."""
+        with self._lock:
+            row = self._rows.get(key)
+            if row is None or row["state"] != "waiting":
+                return
+            row["choices"] = [c for c in row["choices"] or [] if c["id"] != choice]
+            if row["choices"]:
+                return
+            copy = self._finish(row, "human")
+        self._on_done(copy, "human")
+
     def waiting_row(self, key: str) -> dict[str, Any] | None:
         """A copy of a waiting action (for a choice), or None."""
         with self._lock:
@@ -114,13 +128,17 @@ class ActionBoard:
 
     def _open(self, e: Event) -> None:
         aid, auto = _BY_CODE[e.code]
-        if e.code == "ZL-NET-015" and _wifi_card(e):
+        if e.code == "ZL-NET-015" and about_wifi(e.data or {}):
             aid = "human.wifi.check"
         key = f"{aid}|{e.device}"
         row = self._rows.get(key)
-        if row is not None and row["state"] == "waiting":
-            return  # already asked; the first reason stays
         a = CATALOG[aid]
+        if row is not None and row["state"] == "waiting":
+            if a.get("adds_choices"):  # GAP-293: the second test without a report had no
+                had = row["choices"] or []  # button, and its report could never be made
+                new = _choices((e.data or {}).get("choices")) or []
+                row["choices"] = [*had, *(c for c in new if c not in had)]
+            return  # already asked; the first reason stays
         if row is not None:
             self._order.remove(key)
         self._rows[key] = {
@@ -156,12 +174,6 @@ class ActionBoard:
             del self._rows[k]
             self._since.pop(k, None)
         return {k: v for k, v in row.items() if k != "_waited_s"}
-
-
-def _wifi_card(e: Event) -> bool:
-    """NET-015 of a Wi-Fi card: its reading before the drop had Wi-Fi values."""
-    d = e.data or {}
-    return any(isinstance((d.get(k) or {}).get("wifi"), dict) for k in ("before", "after"))
 
 
 def _ask(v: Any) -> dict[str, Any] | None:

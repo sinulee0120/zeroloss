@@ -3,6 +3,7 @@ summarized like a PC receiver's, from the first second with packets and the PAT.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import time
@@ -15,7 +16,9 @@ from core.blocks.tablets import TabletError
 from core.events.bus import Event, EventBus
 from core.protocol.envelope import ZlError
 from core.records.jsonl import read_jsonl
-from modules.iptv.receiver.tablet import TabletConfig, TabletReceiver
+from modules.iptv.receiver.tablet import HeldWifi, TabletConfig, TabletReceiver
+
+AP1, AP2 = "02:00:5e:00:00:01", "02:00:5e:00:00:02"
 
 
 class FakeTablets:
@@ -40,8 +43,10 @@ class FakeTablets:
     def app_uids(self, serial: str) -> set[int]:
         return {10123}
 
+    ap = AP1
+
     def wifi_status(self, serial: str) -> dict[str, Any]:
-        return {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": self.ssid}
+        return {"std": "11ax", "freq": 5745, "rx_mbps": 1201, "ssid": self.ssid, "bssid": self.ap}
 
     def random_mac(self, serial: str) -> bool:
         return False  # on its network with its own MAC (TAB-020)
@@ -119,6 +124,12 @@ class FakeTablets:
             raise TabletError("read the app process", "adb: device 'R1' not found")
         return self.app_alive
 
+    def start_receiving(self, serial: str, params: dict[str, Any]) -> None:
+        self.call(serial, "POST", "/v1/receiver/start", params)
+
+    def stop_receiving(self, serial: str) -> None:
+        self.call(serial, "POST", "/v1/receiver/stop")
+
     def call(
         self, serial: str, method: str, path: str, params: dict[str, Any] | None = None
     ) -> Any:
@@ -143,6 +154,125 @@ def rec(seq: int, rx: int = 3000, pat: int = 1, lost: int = 0) -> dict[str, Any]
 
 
 CFG = TabletConfig("R1", "tablet-1", "A1", 1, "239.1.1.1", 5004, "b", cell_s=10)
+
+
+class OnAir:
+    """A tablet that measures on a Wi-Fi channel; ``second`` gives the next second."""
+
+    def __init__(self, tmp_path: Path, held: HeldWifi | None = None) -> None:
+        self.fake, self.events = FakeTablets(), []  # type: tuple[FakeTablets, list[Event]]
+        bus = EventBus()
+        bus.subscribe(self.events.append)
+        self.r = TabletReceiver(CFG, tmp_path, bus, self.fake, wait=lambda s: True,  # type: ignore[arg-type]
+                                held=held)  # fmt: skip
+        self.r.start()
+        self.r._read_wifi()  # every 10 s in the pull loop, the first time at once
+        for _ in range(6):
+            self.send(36)
+
+    def send(self, ch: int | None, band: str = "5GHz") -> None:
+        r = rec(len(self.fake.records) + 1)
+        if ch is not None:  # the app's own Wi-Fi keys (WifiKeys.kt); none while it is off
+            r |= {"wch": ch, "wbd": band, "rssi": -50, "wlm": 900}
+        self.fake.records.append(r)
+        self.r._pull()
+
+    def second(self, ch: int | None, band: str = "5GHz") -> dict[str, Any]:
+        self.send(ch, band)
+        assert self.r.last_1s is not None  # measuring
+        return self.r.last_1s
+
+    def moves(self) -> list[tuple[str, Any, Any]]:
+        """(code, (channel, access point) before, after) of each move said, then forgotten."""
+        said = [e for e in self.events if e.code in ("ZL-NET-016", "ZL-NET-017")]
+        self.events.clear()
+        assert all(e.level == "warn" and e.data["device"] == "tablet-1" for e in said)
+        out: list[tuple[str, Any, Any]] = []
+        for e in said:
+            a, b = e.data["before"]["wifi"], e.data["after"]["wifi"]
+            out.append((e.code, (a["channel"], a["bssid"]), (b["channel"], b["bssid"])))
+        return out
+
+
+def test_a_tablets_channel_and_access_point_moves_are_said(tmp_path: Path) -> None:
+    """GAP-307 (09 NET-016/017, 10 "태블릿·무선 PC 각각"): the app marked the second it was on
+    another channel and nobody read the mark: no problem, no R-20, no history."""
+    t = OnAir(tmp_path)
+    assert t.r.measuring and t.moves() == []
+    t.fake.ap = AP2
+    now = t.second(149)  # within the second, its access point read at once
+    assert t.moves() == [("ZL-NET-017", (36, AP1), (149, AP2)),
+                         ("ZL-NET-016", (36, AP1), (149, AP2))]  # fmt: skip
+    assert now["wcc"] == 1 and now["wbc"] == 1
+    now = t.second(149)
+    assert t.moves() == [] and "wcc" not in now and "wbc" not in now
+    t.fake.ap = AP1  # the same channel: found by the reading every 10 s
+    t.r._read_wifi()
+    now = t.second(149)
+    assert t.moves() == [("ZL-NET-017", (149, AP2), (149, AP1))]
+    assert now["wbc"] == 1 and "wcc" not in now
+    t.r.stop()
+    (box,) = [c["wifi"] for c in t.r.take_summaries() if c["partial"]]
+    assert (box["channel_changes"], box["bssid_changes"], box["bssid"]) == (1, 2, AP1)
+
+
+def test_a_move_while_the_tablet_was_off_the_air_is_said_when_it_is_back(tmp_path: Path) -> None:
+    """GAP-133's rule for a PC: compared with the last reading before the drop."""
+    t = OnAir(tmp_path)
+    t.second(None)
+    t.second(None)
+    assert t.moves() == []
+    t.second(6, "2.4GHz")
+    assert t.moves() == [("ZL-NET-016", (36, AP1), (6, AP1))]
+
+
+def test_a_tablet_off_the_wifi_is_a_lost_link(tmp_path: Path) -> None:
+    """GAP-311 (09 NET-015, one code for every link): a PC's dropped Wi-Fi was told; a
+    tablet's left only lost packets, and R-21 (the stream waits after it) never saw one."""
+    t = OnAir(tmp_path)
+    t.events.clear()
+    t.second(None)
+    t.second(None)
+    (down,) = t.events  # once
+    assert (down.code, down.level, down.data["device"]) == ("ZL-NET-015", "error", "tablet-1")
+    assert down.text == "tablet-1: Link Wi-Fi went down"
+    assert down.data["before"]["wifi"]["channel"] == 36  # a Wi-Fi's: never a cable's (R-19)
+    t.events.clear()
+    t.second(36)
+    (up,) = t.events
+    assert up.level == "info" and up.data["clears"] == ["ZL-NET-015"]
+    assert up.data["device"] == "tablet-1" and "channel 36" in up.text
+
+
+def test_the_link_is_back_only_on_the_tests_network(tmp_path: Path) -> None:
+    """GAP-311 with TAB-019: on another network the test's link is still lost."""
+    t = OnAir(tmp_path, held=HeldWifi("TV", "", ""))
+    t.fake.ssid = None
+    t.second(None)
+    t.r._read_wifi()  # the reading every 10 s: "now on no network"
+    t.fake.ssid, t.fake.ap = "Home", AP2
+    t.second(1, "2.4GHz")
+    assert [e.code for e in t.events if e.level != "info"] == ["ZL-NET-015", "ZL-TAB-019"]
+    assert not any("ZL-NET-015" in (e.data.get("clears") or []) for e in t.events)
+    t.events.clear()
+    t.second(None)
+    t.fake.ssid, t.fake.ap = "TV", AP1
+    t.second(36)  # read at once, not at the next 10 s: R-21 counts from here
+    assert [e.data.get("clears") for e in t.events] == [["ZL-TAB-019"], ["ZL-NET-015"]]
+    assert t.moves() == []
+
+
+def test_another_network_is_not_the_routers_move(tmp_path: Path) -> None:
+    """TAB-019 says that Android left the test's network: its channel is not the router's."""
+    t = OnAir(tmp_path, held=HeldWifi("TV", "", ""))
+    t.fake.ssid, t.fake.ap = "Home", AP2
+    t.second(1, "2.4GHz")
+    assert [e.code for e in t.events if e.level == "warn"] == ["ZL-TAB-019"]
+    assert t.moves() == []
+    t.fake.ssid, t.fake.ap = "TV", AP1
+    t.r._read_wifi()
+    t.second(36)
+    assert t.moves() == []  # back where it was
 
 
 def receiver(tmp_path: Path, fake: FakeTablets) -> TabletReceiver:
@@ -308,6 +438,115 @@ def test_a_player_that_never_settles_is_measured_after_5_s(tmp_path: Path) -> No
     fake.records = [{**rec(i + 1), "pb": "freeze"} for i in range(8)]
     r._pull()
     assert r.measuring  # the playback problem then shows in the cells
+    r.stop()
+
+
+def _dark(first: int, last: int, **kw: Any) -> list[dict[str, Any]]:
+    """Seconds with the channel and no picture at all."""
+    return [{**rec(i, **kw), "pb": "none"} for i in range(first, last + 1)]
+
+
+def _started(tmp_path: Path, fake: FakeTablets, **kw: Any) -> tuple[TabletReceiver, list[Any]]:
+    """A receiver told to start, its own pull thread ended, and what it says."""
+    bus = EventBus()
+    seen = _said(bus)
+    cfg = dataclasses.replace(CFG, **kw)
+    r = TabletReceiver(cfg, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)
+    return r, seen
+
+
+def test_a_tablet_that_shows_no_picture_is_tab_015(tmp_path: Path) -> None:
+    """GAP-304 (09 TAB-015): the channel came whole and the player showed nothing, as behind
+    a lock screen (R20261203-201043). Nothing said so: the Controller called it "no video
+    after warm-up", the router's."""
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake)
+    fake.records = _dark(1, 14)
+    r._pull()
+    assert not r.measuring and not [e for e in seen if e.code == "ZL-TAB-015"]
+    fake.records = _dark(1, 17)  # S-28: 15 s, as a PC receiver's warm-up
+    r._pull()
+    said = [e for e in seen if e.code == "ZL-TAB-015"]
+    assert [(e.level, e.data["device"]) for e in said] == [("error", "tablet-1")]
+    assert said[0].text.startswith("Player did not start on tablet-1: no picture")
+    assert r.measuring and r.last_1s is not None  # a test that is on goes on measuring
+    assert (r.last_1s["e"], r.last_1s["pb"]) == (2, "none")
+    r.stop()
+
+
+def test_a_tablet_that_keeps_losing_packets_is_the_networks(tmp_path: Path) -> None:
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake)
+    fake.records = _dark(1, 30, lost=40)
+    r._pull()
+    assert not r.measuring and not [e for e in seen if e.code == "ZL-TAB-015"]
+    r.stop()
+
+
+def test_a_channel_that_came_late_leaves_the_player_its_time(tmp_path: Path) -> None:
+    """First packets after 9 s: the player has had them for 6 s when S-28 is up."""
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake)
+    fake.records = [rec(i, rx=0, pat=0) for i in range(1, 10)] + _dark(10, 18)
+    r._pull()
+    assert not [e for e in seen if e.code == "ZL-TAB-015"]
+    fake.records += _dark(19, 19)
+    r._pull()
+    assert [e.code for e in seen if e.level == "error"] == ["ZL-TAB-015"]
+    r.stop()
+
+
+def test_a_short_start_up_wait_is_kept(tmp_path: Path) -> None:
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake, warmup_max_s=5)  # S-28's least
+    fake.records = _dark(1, 5)
+    r._pull()
+    assert [e.code for e in seen if e.level == "error"] == ["ZL-TAB-015"]
+    r.stop()
+
+
+def test_a_test_being_stopped_says_nothing_of_the_picture(tmp_path: Path) -> None:
+    """The start again primed (S-18 Auto) stops this one first: its last seconds must not
+    fail the new start."""
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake)
+    fake.records = _dark(1, 20)
+    r.stop()  # takes the app's last seconds
+    assert not [e for e in seen if e.code == "ZL-TAB-015"]
+
+
+def test_an_app_started_again_without_a_picture_is_measured_on(tmp_path: Path) -> None:
+    """GAP-304: after TAB-003 in a running test a player that stayed dark left the tablet
+    unmeasured to the end, and nothing said why (09 TAB-016: measuring goes on)."""
+    fake = FakeTablets()
+    r, seen = _started(tmp_path, fake)
+    fake.records = [rec(i) for i in range(1, 6)]
+    r._pull()
+    assert r.measuring
+    r._app_stopped("the app is not running on the tablet")  # started again at once
+    fake.records += _dark(6, 25, lost=1)  # whatever the network does: the test is on
+    r._pull()
+    assert [(e.code, e.level) for e in seen if e.code in ("ZL-TAB-015", "ZL-TAB-016")] == [
+        ("ZL-TAB-016", "warn")]  # fmt: skip
+    assert r.last_1s is not None and r.last_1s["pb"] == "none" and r.lost_total >= 5
+    r.stop()
+
+
+def test_a_dark_tablet_is_looked_at_soon(tmp_path: Path) -> None:
+    """TAB-016: the app's screen is asked for every 10 s; without a picture after 5 s it is
+    asked at once, so the start is not over before the app is back in front."""
+    fake = FakeTablets()
+    r, _ = _started(tmp_path, fake)
+    fake.in_front = False
+    for last, fronts in ((4, 1), (5, 2)):
+        fake.records = _dark(1, last)
+        waits = iter([False, True])
+        r._wait = lambda s: next(waits)  # noqa: B023  (called in this round only)
+        r._pull_rounds()
+        assert fake.started_app == fronts
     r.stop()
 
 
@@ -518,6 +757,90 @@ def test_a_trouble_second_keeps_the_tablets_screen_as_evidence(tmp_path: Path) -
     r.stop()
 
 
+class Shots:
+    """A tablet receiver whose screen recordings last as long as the test wants."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        import threading
+
+        self.fake = FakeTablets()
+        self.recording, self.let_go = threading.Semaphore(0), threading.Semaphore(0)
+
+        def record(serial: str, out: Path, seconds: int) -> None:
+            self.recording.release()
+            assert self.let_go.acquire(timeout=10)
+            out.write_bytes(b"mp4")
+
+        self.fake.screen_record = record  # type: ignore[method-assign]
+        self.drawn: list[tuple[str, float]] = []
+        cfg = TabletConfig("R1", "tablet-1", "A1", 1, "239.1.1.1", 5004, "b", cell_s=10,
+                           buffer_ms=3000)  # fmt: skip
+
+        def render(src: Path, jpg: Path, at_s: float) -> None:
+            self.drawn.append((src.name, round(at_s, 1)))
+            jpg.write_bytes(b"grid")
+
+        self.r = TabletReceiver(cfg, tmp_path, EventBus(), self.fake,  # type: ignore[arg-type]
+                                wait=lambda s: True, render=render)  # fmt: skip
+        self.r.records_dir.mkdir(parents=True, exist_ok=True)
+
+    def done(self) -> list[dict[str, Any]]:
+        """Every recording let go and over: what each one kept."""
+        import threading
+
+        for _ in range(9):
+            self.let_go.release()
+        for t in threading.enumerate():
+            if t.name.endswith("-screen"):
+                t.join(5)
+        files = sorted(self.r.records_dir.glob("*_ev_e*.json"))
+        return [json.loads(p.read_text(encoding="utf-8")) for p in files]
+
+
+def test_a_loss_after_packets_out_of_order_keeps_its_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GAP-296: a second that was only out of order took the minute's one recording, and the
+    loss after it had none."""
+    s = Shots(tmp_path)
+    s.r._screenshot(10, ["reordered 3"])
+    assert s.recording.acquire(timeout=5)
+    s.r._screenshot(12, ["lost 40"])  # on the same video, 2 s later
+    s.r._screenshot(13, ["lost 1"])  # a minute has not passed since that loss
+    (one,) = s.done()
+    assert one["e"] == 10 and one["why"] == ["reordered 3", "lost 40 (2 s later)"]
+    assert s.drawn == [("R1_ev_e000010_ch1.mp4", 3.7)]  # 3 s buffer - 1.3 s + 2 s
+    # the recording is over: a loss gets its own
+    s = Shots(tmp_path / "b")
+    s.r._screenshot(10, ["reordered 3"])
+    s.done()
+    s.r._screenshot(30, ["lost 40"])
+    s.r._screenshot(40, ["reordered 1"])  # not again within a minute
+    assert [(x["e"], x["why"]) for x in s.done()] == [(10, ["reordered 3"]), (30, ["lost 40"])]
+
+
+def test_packets_out_of_order_never_use_up_the_losses_screens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from modules.iptv.receiver import tablet
+    from modules.iptv.receiver.evidence import PER_HOUR
+
+    monkeypatch.setattr(tablet, "MIN_GAP_S", 0.0)
+    monkeypatch.setattr(tablet, "SCREEN_BUDGET_MB", 1)
+    s = Shots(tmp_path)
+    s.done()  # nothing waits from here on
+    for e in range(PER_HOUR + 3):
+        s.r._screenshot(e, ["reordered 1"])
+        s.done()
+    assert len(s.done()) == PER_HOUR
+    s.r._screenshot(100, ["lost 1"])
+    assert s.done()[-1]["why"] == ["lost 1"]
+    s.r._shots, s.r._order_bytes = [], 600_000  # half of the room is the losses'
+    s.r._screenshot(200, ["reordered 1"])
+    s.r._screenshot(300, ["lost 2"])
+    assert [x["e"] for x in s.done()][-2:] == [100, 300]
+
+
 def test_a_tablet_that_cannot_record_its_screen_keeps_one_frame(tmp_path: Path) -> None:
     import threading
 
@@ -717,3 +1040,89 @@ def test_a_stop_while_android_started_the_app_anew_still_puts_everything_back(
     r.stop()  # no error
     assert r.state == "IDLE" and fake.held == [] and fake.paused == []
     assert [p for m, p, _ in fake.calls if m == "POST"][-1] == "/v1/receiver/stop"
+
+
+@pytest.mark.parametrize("how", ["stop command", "safe stop"])
+def test_a_faulted_tablet_is_still_told_to_stop_and_put_back(tmp_path: Path, how: str) -> None:
+    """20 GAP-290 (2026-12-25 audit): records that could not be written (a full disk) put the
+    tablet's part in FAULT; its stop was then skipped, so the app went on receiving and the
+    paused scans and the held Wi-Fi stayed so until Reset All."""
+    from types import SimpleNamespace
+
+    from modules.iptv.module import IptvModule
+
+    fake = FakeTablets()
+    fake.records = [rec(1)]
+    r = TabletReceiver(CFG, tmp_path, EventBus(), fake, wait=lambda s: False,  # type: ignore[arg-type]
+                       held=HeldWifi("TV"))  # fmt: skip
+
+    def full(*_: Any, **__: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    r._pull = full  # type: ignore[method-assign]
+    r.start()
+    assert r._thread is not None
+    r._thread.join(5)
+    assert r.state == "FAULT" and fake.paused and fake.held
+    m: Any = IptvModule()
+    m.node = SimpleNamespace(flow=SimpleNamespace(state=None, move=lambda *a, **k: None))
+    m.tablet_rx = {CFG.device: r}
+    if how == "stop command":
+        assert m.tablet_stop(SimpleNamespace(params={"device": CFG.device}))["stopped"]
+    else:
+        m.safe_stop("test")
+    assert ("POST", "/v1/receiver/stop") in [c[:2] for c in fake.calls]
+    assert fake.paused == [] and fake.held == [] and r.state == "IDLE"
+
+
+def test_a_stop_whose_last_seconds_cannot_be_written_still_puts_all_back(tmp_path: Path) -> None:
+    """GAP-290: the disk fills at the very end."""
+    fake = FakeTablets()
+    r = receiver(tmp_path, fake)
+    r.start()
+
+    def full(*_: Any, **__: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    r._pull = full  # type: ignore[method-assign]
+    r.stop()
+    assert ("POST", "/v1/receiver/stop") in [c[:2] for c in fake.calls]
+    assert fake.paused == [] and r.state == "IDLE"
+
+
+def test_a_lost_answer_at_the_end_still_tells_the_tablet_to_stop(tmp_path: Path) -> None:
+    """GAP-300: the last pull was not answered and the app was never told to stop: it went
+    on receiving, and the router sent it the channel in later tests."""
+    fake, bus, seen = FakeTablets(), EventBus(), list[Event]()
+    bus.subscribe(seen.append)
+    r = TabletReceiver(CFG, tmp_path, bus, fake, wait=lambda s: True)  # type: ignore[arg-type]
+    r.start()
+
+    def lost(*_: Any, **__: Any) -> None:
+        raise TabletError("tablet app", "timed out")
+
+    r._pull = lost  # type: ignore[method-assign]
+    r.stop()
+    assert ("POST", "/v1/receiver/stop") in [c[:2] for c in fake.calls]
+    assert r.state == "IDLE" and "ZL-TAB-017" not in {e.code for e in seen}
+    r.start()
+    fake.away = True  # nor the stop: said once
+    r.stop()
+    assert [e.code for e in seen if e.level == "warn"] == ["ZL-TAB-017"]
+
+
+def test_a_failed_start_tells_the_tablet_to_stop(tmp_path: Path) -> None:
+    """GAP-300: the app had started, only its answer (or the next question's) was lost."""
+    fake = FakeTablets()
+    real = fake.call
+
+    def call(serial: str, method: str, path: str, params: Any = None) -> Any:
+        got = real(serial, method, path, params)
+        if path.startswith("/v1/records"):
+            raise TabletError("tablet app", "timed out")
+        return got
+
+    fake.call = call  # type: ignore[method-assign]
+    with pytest.raises(ZlError):
+        receiver(tmp_path, fake).start()
+    assert ("POST", "/v1/receiver/stop") in [c[:2] for c in fake.calls]

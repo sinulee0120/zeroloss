@@ -2,8 +2,9 @@
 
 One job: say which Wi-Fi NICs this PC has (SSID, IP, MAC) and connect one of them to
 the test Wi-Fi. Linux only for now (NetworkManager): one profile ``zeroloss-test-wifi``
-is made again on every join, with ``never-default`` so the Wi-Fi never takes the
-default route (the wired control link stays). The password never goes on a command
+is made again on every join, with ``never-default`` and ``ignore-auto-dns`` so the
+Wi-Fi never takes the default route or the DNS (the wired control link keeps both: the
+test net's DNS answers names with test-net addresses, GAP-279). The password never goes on a command
 line: ``nmcli connection up`` reads it from a 0600 file that is removed at once. It is
 never logged, returned or put in an error text. Windows comes with V18.
 """
@@ -161,7 +162,8 @@ class WifiJoin:
         add = ["nmcli", "connection", "add", "type", "wifi", "con-name", PROFILE,
                "ifname", use.nic, "ssid", ssid, "802-11-wireless.hidden", "yes",
                "connection.autoconnect", "yes",
-               "ipv4.never-default", "yes", "ipv6.never-default", "yes"]  # fmt: skip
+               "ipv4.never-default", "yes", "ipv6.never-default", "yes",
+               "ipv4.ignore-auto-dns", "yes", "ipv6.ignore-auto-dns", "yes"]  # fmt: skip
         if security != "Open":
             add += ["wifi-sec.key-mgmt", KEY_MGMT[security]]
         if bssid:  # one access point = one band, when the SSID is the same on all of them

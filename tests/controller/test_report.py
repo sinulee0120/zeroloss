@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 
 def test_each_box_that_is_not_green_says_why_next_to_the_verdict() -> None:
@@ -158,6 +159,26 @@ def test_the_report_says_how_the_stream_got_through_the_router() -> None:
     assert router_line({"dut": {}}) is None and router_line({}) is None
     r = {"run_id": "R1", "verdict": "PASS", "devices": [], **old}
     assert "Router: NAT mode" in render_html(r, {})
+    assert render_pdf(r).startswith(b"%PDF")
+
+
+def test_the_report_has_each_receivers_playback() -> None:
+    """GAP-305 (09 RCV-020, TAB-016): "not playing" was on the screen during the test and
+    nowhere in its report."""
+    from controller.report import render_html, render_pdf
+
+    dev: dict[str, Any] = {"ch": 1, "colors": {"green": 1}, "cells": [], "loss_total": 0,
+                           "jitter_max_ms": 1.0, "playback": "on"}  # fmt: skip
+    r = {"run_id": "R1", "verdict": "PASS", "devices": [
+        {**dev, "device": "rx", "playback_note": "not playing 0:05:06"},
+        {**dev, "device": "tab", "playback_note": ""},
+        {**dev, "device": "off", "playback": "off", "playback_note": None},
+        {**dev, "device": "old"}]}  # fmt: skip
+    page = render_html(r, {})
+    assert "<th>Playback</th>" in page and "<td>not playing 0:05:06</td>" in page
+    assert "<td>OK</td>" in page and "<td>NOT RUN (playback off)</td>" in page
+    # an earlier build's result, or a module without a player: no column of guesses
+    assert "<th>Playback</th>" not in render_html({**r, "devices": [{**dev, "device": "old"}]}, {})
     assert render_pdf(r).startswith(b"%PDF")
 
 

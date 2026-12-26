@@ -219,7 +219,7 @@ def test_loss_put_in_on_purpose_is_counted_exactly(hd: Path, tmp_path: Path) -> 
 # ---------------------------------------------------------------- damaged datagrams
 
 BAD_SYNC = 400  # the first TS packet's sync byte is not 0x47
-BAD_TEI = 800  # transport error indicator set
+BAD_TEI = 800  # transport error indicator set, on the first datagram from here with a packet
 GARBAGE = 1200  # a datagram that is not RTP at all, sent next to the stream
 
 
@@ -229,26 +229,30 @@ def _ts_byte(d: bytes, offset: int, value: int) -> bytes:
     return bytes(b)
 
 
-def _tei_on_a_real_packet(d: bytes) -> bytes:
+def _tei_on_a_real_packet(d: bytes) -> bytes | None:
     """TEI set on the datagram's first TS packet that is not stuffing (a null packet,
-    PID 0x1FFF, is skipped by the analyzer as TR 101 290 says)."""
+    PID 0x1FFF, is skipped by the analyzer as TR 101 290 says). None: stuffing only, as
+    about one datagram in ten of this stream is (2026-12-26: the test failed by chance)."""
     b = bytearray(d)
     for off in range(RTP, len(b) - 187, 188):
         if ((b[off + 1] & 0x1F) << 8 | b[off + 2]) != 0x1FFF:
             b[off + 1] |= 0x80
             return bytes(b)
-    raise AssertionError("a datagram of stuffing only")
+    return None
 
 
 @live
 def test_damaged_datagrams_are_errors_never_loss(hd: Path, tmp_path: Path) -> None:
+    tei: list[int] = []  # where it was put in
+
     def plan(i: int | None, d: bytes) -> list[bytes]:
         if i == BAD_SYNC:
             return [_ts_byte(d, 0, 0x46)]
-        if i == BAD_TEI:
-            return [_tei_on_a_real_packet(d)]
         if i == GARBAGE:
             return [d, b"\x00" * 200]
+        if i is not None and i >= BAD_TEI and not tei and (bad := _tei_on_a_real_packet(d)):
+            tei.append(i)
+            return [bad]
         return [d]
 
     relay, rx = Relay(plan), Receiver()
@@ -267,7 +271,7 @@ def test_damaged_datagrams_are_errors_never_loss(hd: Path, tmp_path: Path) -> No
     t = rx.total("lost", "dup", "sbe", "tei", "p1")
     assert t["lost"] == 0 and t["dup"] == 0, t  # every datagram came: none is lost
     assert t["sbe"] >= 1 and t["p1"] >= 1, t  # TR 101 290 1.2 Sync_byte, priority 1
-    assert t["tei"] >= 1, t  # 2.1, counted only
+    assert tei and t["tei"] >= 1, (tei, t)  # 2.1, counted only
     assert rx.a.not_rtp == 1  # counted, not silently dropped (05 3.2)
 
 
@@ -299,7 +303,11 @@ def test_a_silent_network_is_counted_and_the_measuring_comes_back(hd: Path, tmp_
     assert t["lost"] == GAP_N, t  # exactly what did not come
     silent = [r for r in rx.records if r["rx"] == 0]
     assert len(silent) >= 2  # the seconds without a packet say so (rx 0)
-    after = rx.records[-4:-1]  # the last one is the cut-off second of the stop
+    # the gap is counted one reorder window (1 s) after the stream is back; the two whole
+    # seconds after that one (2026-12-26: "the last three" held it in two runs of six)
+    told = next(k for k, r in enumerate(rx.records) if r["lost"])
+    after = rx.records[told + 1 : told + 3]
+    assert len(after) == 2, rx.records
     assert all(r["rx"] > 500 and r["lost"] == 0 for r in after), after  # measuring again
     # the lost datagrams break each stream's continuity counter once (real, with the
     # loss); the gap itself never reads as a missing table (resync, 05 2.1-2)
@@ -329,5 +337,6 @@ def test_a_sender_that_stops_and_starts_again_is_a_new_segment_not_loss(
     t = rx.total("lost")
     assert t["lost"] == 0, t  # a restarted sender is a new segment (RFC 3550), not loss
     assert rx.a.seq.stats.segment_restarts == 1
-    assert any(r["rx"] == 0 for r in rx.records)  # the stopped seconds: nothing came
-    assert all(r["rx"] > 500 for r in rx.records[-3:-1]), rx.records[-4:]  # measuring again
+    stopped = next(k for k, r in enumerate(rx.records) if r["rx"] == 0)  # nothing came
+    again = [r for r in rx.records[stopped:] if r["rx"] > 500]
+    assert len(again) >= 2, rx.records[stopped:]  # measuring again, for whole seconds

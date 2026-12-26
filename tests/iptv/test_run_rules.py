@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -20,7 +21,7 @@ from modules.iptv.run import (
     stop_steps,
     validate,
 )
-from modules.iptv.summary_rules import RULES, shape
+from modules.iptv.summary_rules import RULES, make_summarizer, shape
 
 
 def plan(**over: Any) -> dict[str, Any]:
@@ -397,6 +398,69 @@ def test_seconds_a_tablet_app_was_down_make_its_cell_grey() -> None:
     assert color.value == "grey" and any("no data for 42 s" in w for w in why)
 
 
+def _played(states: Sequence[str | None], **over: Any) -> list[dict[str, Any]]:
+    """The 5-minute summaries of clean seconds with these playback states."""
+    s = make_summarizer()
+    recs = [{"e": e, "ch": 1, "rx": 3300, "lost": 0, "br": 35_000_000, "jit": 1.0, "dlo": 0.0,
+             "dhi": 1.0, "pb": pb, **over} for e, pb in enumerate(states)]  # fmt: skip
+    pieces = [c for r in recs for c in s.add(r)] + s.flush()
+    return [shape(p, None, True, playback=states[0] is not None) for p in pieces]
+
+
+def test_a_box_in_which_nothing_played_is_never_green() -> None:
+    """GAP-305 (R20261204-232451 t460-rx, 411 s without a picture): the freeze was counted
+    where it began, so the next box had none and was green, and no report said how long."""
+    from modules.iptv.run import create, device_totals
+
+    rules = create()
+    cells = _played(["ok"] * 290 + ["freeze"] * 10 + ["none"] * 306)
+    assert [(c["playback"]["freeze_s"], c["playback"]["not_playing_s"]) for c in cells] == [
+        (10, 0), (0, 300), (0, 6)]  # fmt: skip
+    assert [rules.cell_color(c, 50.0)[0].value for c in cells[1:]] == ["yellow", "yellow"]
+    why = rules.cell_color(cells[1], 50.0)[1]
+    assert why == ("playback issue with clean packets (receiver side): not playing for 300 s",)
+    assert device_totals(cells)["playback_note"] == "not playing 0:05:06 · frozen 0:00:10"
+    # what the network did wrong stays the network's
+    cells[1]["loss"]["lost"] = 3
+    color, why = rules.cell_color(cells[1], 50.0)
+    assert color.value == "red" and not any("receiver side" in w for w in why)
+
+
+def test_the_playback_note_says_what_the_players_said() -> None:
+    from modules.iptv.run import device_totals
+
+    cells = _played(["ok"] * 5)
+    assert device_totals(cells)["playback_note"] == ""  # nothing to say
+    cells[0]["playback"] |= {"freezes": 1, "freeze_s": 2, "frame_drops": 12, "player_restarts": 2,
+                             "decoder_errors": 1, "audio_underruns": 3}  # fmt: skip
+    assert device_totals(cells)["playback_note"] == (
+        "frozen 0:00:02 (1 time) · 12 frames dropped · 1 decoder error · 3 sound gaps · "
+        "restarted 2 times"
+    )
+    old = _played(["ok"] * 5)
+    for key in ("freeze_s", "not_playing_s"):  # a summary of an earlier build
+        del old[0]["playback"][key]
+    assert device_totals(old)["playback_note"] == ""
+    old[0]["playback"]["freezes"] = 3
+    assert device_totals(old)["playback_note"] == "froze 3 times"
+    gone = _played(["none"] * 5)  # the player went away at once: its "freeze" had no second
+    gone[0]["playback"]["freezes"] = 1
+    assert device_totals(gone)["playback_note"] == "not playing 0:00:05"
+    assert device_totals(_played([None] * 5))["playback_note"] is None  # playback off (S-49)
+
+
+def test_a_baseline_with_damaged_or_missing_pictures_verifies_nobody() -> None:
+    """05 4.6.3: "playback issues 0" (GAP-305: decoder errors and dark seconds count too)."""
+    from modules.iptv.run import baseline_of, validate
+
+    p = validate(plan())
+    assert baseline_of(p, "rx", _played(["ok"] * 5))["playback_issues"] == 0
+    damaged = _played(["ok"] * 5)
+    damaged[0]["playback"]["decoder_errors"] = 4
+    assert baseline_of(p, "rx", damaged)["playback_issues"] == 4
+    assert baseline_of(p, "rx", _played(["none"] * 5))["playback_issues"] == 5
+
+
 def test_a_freeze_in_a_cell_with_a_second_of_no_packets_is_not_the_receivers() -> None:
     """2026-12-04 (R20261204-230451): a gap's loss is counted when it ends, maybe in the
     next cell; a cell whose packets stopped is not "playback issue with clean packets"."""
@@ -410,3 +474,24 @@ def test_a_freeze_in_a_cell_with_a_second_of_no_packets_is_not_the_receivers() -
     s["bitrate_bps"] = {**(s.get("bitrate_bps") or {}), "min": 0}
     _, why = rules.cell_color(s, 50.0)
     assert not any("clean packets" in w for w in why)
+
+
+def test_a_freeze_in_a_box_whose_packets_came_late_is_not_called_the_receivers() -> None:
+    """GAP-323: packets over the delay or jitter warning are no clean packets (05 4.6.2). The
+    box still says that nothing played, and for how long; its color stays yellow."""
+    from modules.iptv.run import create
+
+    rules = create()
+    s = summary(300, False)
+    s["playback"] = {**(s.get("playback") or {}), "freezes": 1, "not_playing_s": 3}
+    s["wifi"] = {"rssi_dbm_min": -36}
+    late = "playback issue, and packets came late: not playing for 3 s"
+    own = "playback issue with clean packets (receiver side): not playing for 3 s"
+    for jitter, said, other in (
+        ({"pdv_window_ms": 337.7, "max_ms": 2.0}, late, own),
+        ({"pdv_window_ms": 20.0, "max_ms": 51.0}, late, own),
+        ({"pdv_window_ms": 99.0, "max_ms": 50.0}, own, late),  # neither is over its warning
+    ):
+        s["jitter"] = {**(s.get("jitter") or {}), **jitter}
+        color, why = rules.cell_color(s, 50.0)
+        assert color.value == "yellow" and said in why and other not in why, jitter

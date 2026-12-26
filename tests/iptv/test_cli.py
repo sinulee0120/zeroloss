@@ -324,3 +324,41 @@ def test_run_from_the_saved_choice(lab: Any, capsys: pytest.CaptureFixture[str])
         doc["data"]["dut"]["multicast_path"] == "lan"
         and doc["data"]["dut"]["mode_detected"] is None
     )
+
+
+@pytest.mark.parametrize("how", ["no report", "report made", "another test since"])
+def test_wait_ends_when_the_test_ends_without_a_result(
+    how: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GAP-293: ``zeroloss run --wait`` waited for ever after an end with a full disk."""
+    from types import SimpleNamespace
+
+    from controller import cli as c
+    from core.protocol.envelope import ZlError
+
+    run = {"state": "RUNNING", "run_id": "R2", "result": {"run_id": "R1", "verdict": "PASS"}}
+    over = {**run, "state": "FAULT", "fault": {"reason": "disk full", "run_id": "R2"}}
+    if how == "another test since":
+        over = {**run, "run_id": "R3"}
+    says = iter([run, run, over])
+
+    def get(path: str, **q: Any) -> dict[str, Any]:
+        if path.endswith("/status"):
+            return {"run": next(says)}
+        if how == "no report":
+            raise ZlError("RPT-008", "No report for R2")
+        return {"run_id": q["run"], "verdict": "FAIL"}
+
+    cli = c.Cli(1, as_json=False)
+    cli.client = SimpleNamespace(get=get)  # type: ignore[assignment]
+    monkeypatch.setattr(cli, "command", lambda *a, **k: {"run_id": "R2"})
+    monkeypatch.setattr(c, "_plan_or_setup", lambda *a: {"duration_s": 60})
+    monkeypatch.setattr("controller.cli.time.sleep", lambda s: None)
+    args = SimpleNamespace(plan=None, yes=False, wait=True)
+    if how == "no report":
+        with pytest.raises(ZlError) as e:
+            c._run(cli, args)  # type: ignore[arg-type]
+        assert e.value.code == "ZL-CTL-007" and e.value.why == "disk full"
+        return
+    assert c._run(cli, args) == c.VERDICT_EXIT["FAIL"]  # type: ignore[arg-type]
+    assert "R2: FAIL" in capsys.readouterr().out

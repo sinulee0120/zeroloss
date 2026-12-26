@@ -60,10 +60,13 @@ def collect(
                 if dest.is_file() and dest.stat().st_size == size:
                     files.append({**row, "state": "had"})
                     continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
                     client.download("/v1/records", dest, timeout_s=FILE_TIMEOUT_S, run=run,
                                     device=device, name=name)  # fmt: skip
+                except OSError as e:  # this PC's disk (GAP-298): it ended the fetching with
+                    missing.setdefault(dev.name, f"not written here: {e}")  # nothing said
+                    break
                 except ZlError as e:
                     missing.setdefault(dev.name, f"{e.code} {e.what}")
                     if e.code == UNREACHABLE:
