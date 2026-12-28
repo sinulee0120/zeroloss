@@ -288,15 +288,53 @@ def test_postrm_remove_keeps_data(tmp_path: Path) -> None:
     assert not (root / "opt/zeroloss/modules").exists()
 
 
+def verify_problems(output: str, unit_path: Path) -> list[str]:
+    """Problems `systemd-analyze verify` reports about this unit.
+
+    verify also loads the units ours depend on (Wants=, After=, WantedBy=) and reports
+    warnings about the host's own system units (e.g. the CI runner's
+    /usr/lib/systemd/system/xfs_scrub_all.service:26: Support for option CPUAccounting=
+    has been removed and it is ignored). A message is about our unit when it starts with
+    its path (parse warnings, "<path>:<line>: ...") or its unit name ("<unit>: ...");
+    only the not-yet-installed program ("is not executable") is expected.
+    """
+    ours = (f"{unit_path}:", f"{unit_path.name}:")
+    return [line.strip() for line in output.splitlines()
+            if line.strip().startswith(ours) and "is not executable" not in line]  # fmt: skip
+
+
 @pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd-analyze (Linux)")
 def test_units_are_valid(tmp_path: Path) -> None:
     """systemd-analyze accepts the units (only the not-yet-installed program is missing)."""
     for unit in ("zeroloss-agent.service", "zeroloss-deployer.service"):
-        out = subprocess.run(["systemd-analyze", "verify", str(SCRIPTS / unit)],
+        path = SCRIPTS / unit
+        out = subprocess.run(["systemd-analyze", "verify", str(path)],
                              capture_output=True, text=True, timeout=60)  # fmt: skip
-        problems = [line for line in (out.stdout + out.stderr).splitlines()
-                    if line.strip() and "is not executable" not in line]  # fmt: skip
+        problems = verify_problems(out.stdout + out.stderr, path)
         assert not problems, problems
+
+
+def test_verify_problems_counts_only_our_unit() -> None:
+    """Warnings about the runner's own units do not fail our unit check (CI run failed)."""
+    path = SCRIPTS / "zeroloss-agent.service"
+    syntax = f"{path}:5: Unknown key name 'RestartAlway' in section 'Service', ignoring."
+    dependency = (
+        "zeroloss-agent.service: Failed to create zeroloss-agent.service/start: "
+        "Unit missing.service not found."
+    )
+    output = "\n".join(
+        [
+            syntax,
+            dependency,
+            "zeroloss-agent.service: Command /opt/zeroloss/agent/zeroloss is not executable: "
+            "No such file or directory",
+            "/usr/lib/systemd/system/xfs_scrub_all.service:26: Support for option "
+            "CPUAccounting= has been removed and it is ignored",
+            "walinuxagent.service:21: Support for option CPUAccounting= has been removed "
+            "and it is ignored",
+        ]
+    )
+    assert verify_problems(output, path) == [syntax, dependency]
 
 
 def test_polkit_rule_only_for_the_node_account_and_only_with_polkit(tmp_path: Path) -> None:
